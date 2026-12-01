@@ -1,7 +1,320 @@
+import json
+import types
+
 import pytest
+from botocore.exceptions import ClientError
 
 from metaflow.exception import MetaflowException
 from metaflow.plugins.aws.aws_utils import validate_aws_tag
+from metaflow.plugins.aws.step_functions.event_bridge_client import EventBridgeClient
+from metaflow.plugins.aws.step_functions.step_functions import (
+    StepFunctions,
+    StepFunctionsException,
+    StepFunctionsSchedulingException,
+)
+
+
+class _ResourceNotFound(ClientError):
+    def __init__(self):
+        super().__init__(
+            {"Error": {"Code": "ResourceNotFoundException", "Message": "missing"}},
+            "op",
+        )
+
+
+class _Conflict(ClientError):
+    def __init__(self):
+        super().__init__(
+            {"Error": {"Code": "ConflictException", "Message": "exists"}},
+            "CreateSchedule",
+        )
+
+
+def _access_denied(op="op"):
+    return ClientError(
+        {"Error": {"Code": "AccessDeniedException", "Message": "denied"}},
+        op,
+    )
+
+
+def _validation_error(op="op"):
+    return ClientError(
+        {"Error": {"Code": "ValidationException", "Message": "invalid timezone"}},
+        op,
+    )
+
+
+@pytest.fixture
+def make_sfn_with_schedule():
+    """Minimal StepFunctions stand-in exposing _cron, _timezone, and trigger_explanation."""
+
+    def _make(schedule_value=None, timezone_value=None, has_decorator=True):
+        decos = (
+            {
+                "schedule": [
+                    types.SimpleNamespace(
+                        schedule=schedule_value, timezone=timezone_value
+                    )
+                ]
+            }
+            if has_decorator
+            else {}
+        )
+        instance = object.__new__(StepFunctions)
+        instance.flow = types.SimpleNamespace(_flow_decorators=decos)
+        instance.name = "MyFlow"
+        instance.event_bridge_rule = "MyFlow"
+        return instance
+
+    return _make
+
+
+@pytest.fixture
+def eb_clients(mocker):
+    """Patch get_aws_client with isolated mock events and scheduler clients."""
+    events = mocker.MagicMock()
+    events.exceptions = types.SimpleNamespace(
+        ResourceNotFoundException=_ResourceNotFound
+    )
+    events.remove_targets.return_value = {"FailedEntryCount": 0}
+    events.delete_rule.return_value = {"ResponseMetadata": {"HTTPStatusCode": 200}}
+
+    scheduler = mocker.MagicMock()
+    scheduler.exceptions = types.SimpleNamespace(
+        ResourceNotFoundException=_ResourceNotFound,
+        ConflictException=_Conflict,
+    )
+    scheduler.delete_schedule.return_value = {"ResponseMetadata": {"HTTPStatusCode": 200}}
+
+    def _get_client(service, **kwargs):
+        return {"events": events, "scheduler": scheduler}[service]
+
+    mocker.patch("metaflow.plugins.aws.aws_client.get_aws_client", side_effect=_get_client)
+    return events, scheduler
+
+
+@pytest.mark.parametrize(
+    "has_decorator, schedule_value, timezone_value, expected",
+    [
+        (False, None, None, (None, None)),
+        (True, "0 0 * * ? *", None, ("0 0 * * ? *", None)),
+        (True, "0 0 * * ? *", "America/New_York", ("0 0 * * ? *", "America/New_York")),
+        (True, "0 0 * * ? *", "  Europe/London  ", ("0 0 * * ? *", "Europe/London")),
+        (True, None, "America/New_York", (None, None)),
+    ],
+    ids=[
+        "no_decorator",
+        "utc_default",
+        "with_timezone",
+        "trimmed_timezone",
+        "inactive_schedule_ignores_timezone",
+    ],
+)
+def test_sfn_cron_and_timezone_resolution(
+    make_sfn_with_schedule, has_decorator, schedule_value, timezone_value, expected
+):
+    sfn = make_sfn_with_schedule(
+        schedule_value=schedule_value,
+        timezone_value=timezone_value,
+        has_decorator=has_decorator,
+    )
+    assert (sfn._cron(), sfn._timezone()) == expected
+
+
+@pytest.mark.parametrize("bad_tz", ["", "   ", 123], ids=["empty", "spaces", "non_str"])
+def test_sfn_invalid_timezone_raises(make_sfn_with_schedule, bad_tz):
+    sfn = make_sfn_with_schedule(schedule_value="0 0 * * ? *", timezone_value=bad_tz)
+    with pytest.raises(StepFunctionsException, match="Invalid timezone"):
+        sfn._timezone()
+
+
+@pytest.mark.parametrize(
+    "cron, timezone, expected_substrs",
+    [
+        (None, None, ["No triggers defined."]),
+        ("0 0 * * ? *", None, ["AWS EventBridge.", "*MyFlow*"]),
+        (
+            "0 0 * * ? *",
+            "America/New_York",
+            ["AWS EventBridge Scheduler", "America/New_York", "*MyFlow*"],
+        ),
+    ],
+    ids=["no_cron", "utc_rule", "scheduler_with_timezone"],
+)
+def test_sfn_trigger_explanation(
+    make_sfn_with_schedule, cron, timezone, expected_substrs
+):
+    sfn = make_sfn_with_schedule(schedule_value=cron, timezone_value=timezone)
+    sfn._cron = cron
+    sfn._timezone = timezone
+    explanation = sfn.trigger_explanation()
+    for substr in expected_substrs:
+        assert substr in explanation
+
+
+def test_sfn_schedule_passes_timezone_to_event_bridge_client(
+    make_sfn_with_schedule, mocker, monkeypatch
+):
+    import metaflow.plugins.aws.step_functions.step_functions as sfn_mod
+
+    monkeypatch.setattr(sfn_mod, "EVENTS_SFN_ACCESS_IAM_ROLE", "arn:aws:iam::1:role/eb")
+    mock_eb = mocker.MagicMock()
+    for method in ("cron", "timezone", "role_arn", "state_machine_arn"):
+        getattr(mock_eb, method).return_value = mock_eb
+    mock_eb.schedule.return_value = "MyFlow"
+    mocker.patch.object(sfn_mod, "EventBridgeClient", return_value=mock_eb)
+
+    sfn = make_sfn_with_schedule(
+        schedule_value="0 0 * * ? *", timezone_value="America/New_York"
+    )
+    sfn._cron = "0 0 * * ? *"
+    sfn._timezone = "America/New_York"
+    sfn._state_machine_arn = "arn:aws:states:us-east-1:1:stateMachine:MyFlow"
+
+    sfn.schedule()
+
+    mock_eb.cron.assert_called_once_with("0 0 * * ? *")
+    mock_eb.timezone.assert_called_once_with("America/New_York")
+    mock_eb.schedule.assert_called_once_with()
+    assert sfn.event_bridge_rule == "MyFlow"
+
+
+def test_sfn_schedule_wraps_client_errors(make_sfn_with_schedule, eb_clients, monkeypatch):
+    import metaflow.plugins.aws.step_functions.step_functions as sfn_mod
+
+    _, scheduler = eb_clients
+    scheduler.create_schedule.side_effect = _validation_error("CreateSchedule")
+    monkeypatch.setattr(sfn_mod, "EVENTS_SFN_ACCESS_IAM_ROLE", "arn:aws:iam::1:role/eb")
+
+    sfn = make_sfn_with_schedule(schedule_value="0 0 * * ? *", timezone_value="Bad/Zone")
+    sfn._cron = "0 0 * * ? *"
+    sfn._timezone = "Bad/Zone"
+    sfn._state_machine_arn = "arn:aws:states:us-east-1:1:stateMachine:MyFlow"
+
+    with pytest.raises(StepFunctionsSchedulingException, match="ValidationException"):
+        sfn.schedule()
+
+
+def test_event_bridge_utc_schedule_uses_rules_and_cleans_scheduler(eb_clients):
+    events, scheduler = eb_clients
+    scheduler.delete_schedule.side_effect = _ResourceNotFound()
+
+    name = (
+        EventBridgeClient("MyFlow")
+        .cron("0 0 * * ? *")
+        .timezone(None)
+        .role_arn("arn:aws:iam::1:role/eb")
+        .state_machine_arn("arn:aws:states:us-east-1:1:stateMachine:MyFlow")
+        .schedule()
+    )
+
+    assert name == "MyFlow"
+    events.put_rule.assert_called_once()
+    assert events.put_rule.call_args[1]["ScheduleExpression"] == "cron(0 0 * * ? *)"
+    events.put_targets.assert_called_once()
+    scheduler.create_schedule.assert_not_called()
+    scheduler.delete_schedule.assert_called_once_with(Name="MyFlow")
+
+
+def test_event_bridge_timezone_schedule_creates_scheduler_and_cleans_rule(eb_clients):
+    events, scheduler = eb_clients
+    events.remove_targets.side_effect = _ResourceNotFound()
+
+    name = (
+        EventBridgeClient("MyFlow")
+        .cron("0 0 * * ? *")
+        .timezone("America/New_York")
+        .role_arn("arn:aws:iam::1:role/eb")
+        .state_machine_arn("arn:aws:states:us-east-1:1:stateMachine:MyFlow")
+        .schedule()
+    )
+
+    assert name == "MyFlow"
+    scheduler.create_schedule.assert_called_once_with(
+        Name="MyFlow",
+        ScheduleExpression="cron(0 0 * * ? *)",
+        ScheduleExpressionTimezone="America/New_York",
+        FlexibleTimeWindow={"Mode": "OFF"},
+        Description="Metaflow generated schedule for MyFlow",
+        State="ENABLED",
+        Target={
+            "Arn": "arn:aws:states:us-east-1:1:stateMachine:MyFlow",
+            "Input": json.dumps({"Parameters": json.dumps({})}),
+            "RoleArn": "arn:aws:iam::1:role/eb",
+        },
+    )
+    scheduler.update_schedule.assert_not_called()
+    events.put_rule.assert_not_called()
+    events.remove_targets.assert_called_once_with(Rule="MyFlow", Ids=["MyFlow"])
+
+
+def test_event_bridge_timezone_schedule_updates_on_conflict(eb_clients):
+    _, scheduler = eb_clients
+    scheduler.create_schedule.side_effect = _Conflict()
+
+    (
+        EventBridgeClient("MyFlow")
+        .cron("0 6 * * ? *")
+        .timezone("Asia/Kolkata")
+        .role_arn("arn:aws:iam::1:role/eb")
+        .state_machine_arn("arn:aws:states:us-east-1:1:stateMachine:MyFlow")
+        .schedule()
+    )
+
+    scheduler.create_schedule.assert_called_once()
+    scheduler.update_schedule.assert_called_once()
+    assert scheduler.update_schedule.call_args[1]["ScheduleExpressionTimezone"] == "Asia/Kolkata"
+    assert scheduler.update_schedule.call_args[1]["ScheduleExpression"] == "cron(0 6 * * ? *)"
+
+
+def test_event_bridge_disable_clears_both_backends(eb_clients):
+    events, scheduler = eb_clients
+
+    EventBridgeClient("MyFlow").cron(None).timezone("America/New_York").schedule()
+
+    events.disable_rule.assert_called_once_with(Name="MyFlow")
+    scheduler.delete_schedule.assert_called_once_with(Name="MyFlow")
+
+
+def test_event_bridge_delete_handles_both_backends_and_legacy_iam(eb_clients):
+    events, scheduler = eb_clients
+
+    # Only scheduler exists (rule raises ResourceNotFoundException)
+    events.remove_targets.side_effect = _ResourceNotFound()
+    assert EventBridgeClient("MyFlow").delete() == {"ResponseMetadata": {"HTTPStatusCode": 200}}
+    scheduler.delete_schedule.assert_called_once_with(Name="MyFlow")
+
+    # Neither exists
+    scheduler.delete_schedule.side_effect = _ResourceNotFound()
+    assert EventBridgeClient("MyFlow").delete() is None
+
+    # Legacy events-only IAM policy denies scheduler:DeleteSchedule -> still succeeds
+    events.remove_targets.side_effect = None
+    events.remove_targets.return_value = {"FailedEntryCount": 0}
+    scheduler.delete_schedule.side_effect = _access_denied("DeleteSchedule")
+    assert EventBridgeClient("MyFlow").delete() == {"ResponseMetadata": {"HTTPStatusCode": 200}}
+
+    # Non-missing/non-access-denied errors must propagate
+    events.remove_targets.side_effect = _validation_error("RemoveTargets")
+    with pytest.raises(ClientError, match="ValidationException"):
+        EventBridgeClient("MyFlow").delete()
+
+
+def test_event_bridge_long_name_respects_64_char_limit(eb_clients):
+    _, scheduler = eb_clients
+    long_name = "a" * 80
+
+    formatted_name = (
+        EventBridgeClient(long_name)
+        .cron("0 0 * * ? *")
+        .timezone("America/New_York")
+        .role_arn("arn:aws:iam::1:role/eb")
+        .state_machine_arn("arn:aws:states:us-east-1:1:stateMachine:" + long_name)
+        .schedule()
+    )
+
+    assert len(formatted_name) == 64
+    assert scheduler.create_schedule.call_args[1]["Name"] == formatted_name
 
 
 @pytest.mark.parametrize(

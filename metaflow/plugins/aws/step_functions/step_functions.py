@@ -88,6 +88,7 @@ class StepFunctions(object):
         self._client = StepFunctionsClient()
         self._workflow = self._compile()
         self._cron = self._cron()
+        self._timezone = self._timezone()
         self._state_machine_arn = None
 
     def to_json(self):
@@ -98,6 +99,12 @@ class StepFunctions(object):
             # Sometime in the future, we should vendor (or write) a utility
             # that can translate cron specifications into a human-readable
             # format and push to the user for a better UX, someday.
+            if self._timezone:
+                return (
+                    "This workflow triggers automatically "
+                    "via a cron schedule *%s* (timezone *%s*) defined in AWS EventBridge Scheduler."
+                    % (self.event_bridge_rule, self._timezone)
+                )
             return (
                 "This workflow triggers automatically "
                 "via a cron schedule *%s* defined in AWS EventBridge."
@@ -160,6 +167,7 @@ class StepFunctions(object):
             self.event_bridge_rule = (
                 EventBridgeClient(self.name)
                 .cron(self._cron)
+                .timezone(self._timezone)
                 .role_arn(EVENTS_SFN_ACCESS_IAM_ROLE)
                 .state_machine_arn(self._state_machine_arn)
                 .schedule()
@@ -497,12 +505,21 @@ class StepFunctions(object):
     def _cron(self):
         schedule = self.flow._flow_decorators.get("schedule")
         if schedule:
-            schedule = schedule[0]
-            if schedule.timezone is not None:
-                raise StepFunctionsException(
-                    "Step Functions does not support scheduling with a timezone."
-                )
-            return schedule.schedule
+            return schedule[0].schedule
+        return None
+
+    def _timezone(self):
+        schedule = self.flow._flow_decorators.get("schedule")
+        if schedule and schedule[0].schedule is not None:
+            tz = schedule[0].timezone
+            if tz is not None:
+                if not isinstance(tz, str) or not tz.strip():
+                    raise StepFunctionsException(
+                        "Invalid timezone *%s* for @schedule. "
+                        "Specify a valid IANA timezone name (e.g. America/New_York)."
+                        % (tz,)
+                    )
+                return tz.strip()
         return None
 
     def _process_parameters(self):
