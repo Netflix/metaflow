@@ -499,8 +499,7 @@ class StepFunctions(object):
         if schedule:
             schedule = schedule[0]
             if schedule.timezone is not None:
-                raise StepFunctionsException(
-                    "Step Functions does not support scheduling with a timezone."
+                        return schedule.schedule
                 )
             return schedule.schedule
         return None
