@@ -1,17 +1,10 @@
 from io import BytesIO
-from .s3util import aws_retry, get_s3_client
-
-try:
-    # python2
-    from urlparse import urlparse
-except:
-    # python3
-    from urllib.parse import urlparse
+from .s3util import aws_retry, get_s3_client, parse_s3_url
 
 
 class S3Tail(object):
     def __init__(self, s3url):
-        url = urlparse(s3url)
+        url = parse_s3_url(s3url)
         self.s3, self.ClientError = get_s3_client()
         self._bucket = url.netloc
         self._key = url.path.lstrip("/")
