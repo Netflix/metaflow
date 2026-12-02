@@ -34,20 +34,42 @@ class StepFunctionsSchedulingException(MetaflowException):
     headline = "AWS Step Functions scheduling error"
 
 
-def _uses_scheduler_in_deployment(workflow):
-    """Return True if a Step Functions definition used EventBridge Scheduler."""
+def _get_schedule_timezone_marker(workflow):
+    """Return stored EventBridge Scheduler timezone marker, or None."""
     if not isinstance(workflow, dict):
-        return False
+        return None
     definition = workflow.get("definition")
     if not isinstance(definition, str):
-        return False
+        return None
     try:
         parsed = json.loads(definition)
         start_name = parsed.get("StartAt", "start")
         params = parsed["States"][start_name]["Parameters"]["Parameters"]
-        return "metaflow.schedule_timezone" in params
-    except (ValueError, TypeError, KeyError):
-        return False
+        tz = params.get("metaflow.schedule_timezone")
+        return tz if isinstance(tz, str) and tz else None
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return None
+
+
+def _uses_scheduler_in_deployment(workflow):
+    """Return True if a Step Functions definition used EventBridge Scheduler."""
+    return _get_schedule_timezone_marker(workflow) is not None
+
+
+def _with_schedule_timezone_marker(definition_json, timezone):
+    """Preserve metaflow.schedule_timezone in definition JSON until cleanup."""
+    if not isinstance(definition_json, str) or not timezone:
+        return definition_json
+    try:
+        parsed = json.loads(definition_json)
+        start_name = parsed.get("StartAt", "start")
+        params = parsed["States"][start_name]["Parameters"]["Parameters"]
+        if isinstance(params, dict):
+            params["metaflow.schedule_timezone"] = timezone
+            return json.dumps(parsed, indent=4)
+    except (ValueError, TypeError, KeyError, AttributeError):
+        pass
+    return definition_json
 
 
 class StepFunctions(object):
@@ -106,6 +128,8 @@ class StepFunctions(object):
         self._cron = self._cron()
         self._timezone = self._timezone()
         self._had_scheduler = False
+        self._preserved_schedule_timezone = None
+        self._log_execution_history = False
         self._state_machine_arn = None
 
     def to_json(self):
@@ -154,14 +178,23 @@ class StepFunctions(object):
                     "METAFLOW_SFN_EXECUTION_LOG_GROUP_ARN "
                     "environment variable."
                 )
-        if not self._cron or not self._timezone:
-            self._had_scheduler = _uses_scheduler_in_deployment(
-                self._client.get(self.name)
-            )
+        self._log_execution_history = log_execution_history
+        self._preserved_schedule_timezone = None
+        self._had_scheduler = False
         try:
+            if not self._cron or not self._timezone:
+                self._preserved_schedule_timezone = _get_schedule_timezone_marker(
+                    self._client.get(self.name)
+                )
+                self._had_scheduler = self._preserved_schedule_timezone is not None
+            definition = self.to_json()
+            if self._preserved_schedule_timezone is not None:
+                definition = _with_schedule_timezone_marker(
+                    definition, self._preserved_schedule_timezone
+                )
             self._state_machine_arn = self._client.push(
                 name=self.name,
-                definition=self.to_json(),
+                definition=definition,
                 role_arn=SFN_IAM_ROLE,
                 log_execution_history=log_execution_history,
             )
@@ -194,6 +227,20 @@ class StepFunctions(object):
                 .state_machine_arn(self._state_machine_arn)
                 .schedule()
             )
+            if getattr(self, "_had_scheduler", False) and (
+                not self._cron or not self._timezone
+            ):
+                # Drop the temporary timezone marker only after Scheduler cleanup.
+                self._client.push(
+                    name=self.name,
+                    definition=self.to_json(),
+                    role_arn=SFN_IAM_ROLE,
+                    log_execution_history=getattr(
+                        self, "_log_execution_history", False
+                    ),
+                )
+                self._had_scheduler = False
+                self._preserved_schedule_timezone = None
         except Exception as e:
             raise StepFunctionsSchedulingException(repr(e))
 

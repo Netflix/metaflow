@@ -109,9 +109,9 @@ class EventBridgeClient(object):
             # Avoid duplicate triggers if the flow previously used a UTC rule.
             self._delete_rule()
         else:
-            self._set()
-            # Avoid duplicate triggers if the flow previously used a timezone schedule.
+            # Remove any stale timezone schedule before enabling the UTC rule.
             self._delete_scheduler()
+            self._set()
         return self.name
 
     def _disable(self):
@@ -182,7 +182,7 @@ class EventBridgeClient(object):
         )
 
     def _delete_scheduler(self):
-        scheduler = self._get_scheduler(optional=True)
+        scheduler = self._get_scheduler(optional=not self._require_scheduler_cleanup)
         if scheduler is None:
             return None
         return _cleanup(
