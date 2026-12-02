@@ -1,1369 +1,852 @@
-import hashlib
+import base64
 import json
-import os
-import random
-import string
-import sys
-from collections import defaultdict
+import re
+from hashlib import sha1
 
-from metaflow import R
-from metaflow.decorators import flow_decorators
-from metaflow.exception import MetaflowException
+from metaflow import JSONType, current, decorators, parameters
+from metaflow._vendor import click
+from metaflow.exception import MetaflowException, MetaflowInternalError
 from metaflow.metaflow_config import (
-    EVENTS_SFN_ACCESS_IAM_ROLE,
-    S3_ENDPOINT_URL,
-    SFN_DYNAMO_DB_TABLE,
-    SFN_EXECUTION_LOG_GROUP_ARN,
-    SFN_IAM_ROLE,
-    SFN_S3_DISTRIBUTED_MAP_OUTPUT_PATH,
+    FEAT_ALWAYS_UPLOAD_CODE_PACKAGE,
+    SERVICE_VERSION_CHECK,
+    SFN_STATE_MACHINE_PREFIX,
+    SFN_COMPRESS_STATE_MACHINE,
+    UI_URL,
 )
-from metaflow.parameters import deploy_time_eval
-from metaflow.user_configs.config_options import ConfigInput
-from metaflow.util import dict_to_cli_options, to_pascalcase
+from metaflow.package import MetaflowPackage
+from metaflow.plugins.aws.batch.batch_decorator import BatchDecorator
+from metaflow.tagging_util import validate_tags
+from metaflow.util import get_username, to_bytes, to_unicode, version_parse
 
-from ..batch.batch import Batch
-from .event_bridge_client import EventBridgeClient
-from .step_functions_client import StepFunctionsClient
+from .production_token import load_token, new_token, store_token
+from .step_functions import StepFunctions
+from metaflow.tagging_util import validate_tags
+from ..aws_utils import validate_aws_tag
 
-
-class StepFunctionsException(MetaflowException):
-    headline = "AWS Step Functions error"
-
-
-class StepFunctionsSchedulingException(MetaflowException):
-    headline = "AWS Step Functions scheduling error"
+VALID_NAME = re.compile(r"[^a-zA-Z0-9_\-\.]")
 
 
-def _get_schedule_timezone_marker(workflow):
-    """Return stored EventBridge Scheduler timezone marker, or None."""
-    if not isinstance(workflow, dict):
-        return None
-    definition = workflow.get("definition")
-    if not isinstance(definition, str):
-        return None
-    try:
-        parsed = json.loads(definition)
-        start_name = parsed.get("StartAt", "start")
-        params = parsed["States"][start_name]["Parameters"]["Parameters"]
-        tz = params.get("metaflow.schedule_timezone")
-        return tz if isinstance(tz, str) and tz else None
-    except (ValueError, TypeError, KeyError, AttributeError):
-        return None
+class IncorrectProductionToken(MetaflowException):
+    headline = "Incorrect production token"
 
 
-def _uses_scheduler_in_deployment(workflow):
-    """Return True if a Step Functions definition used EventBridge Scheduler."""
-    return _get_schedule_timezone_marker(workflow) is not None
+class RunIdMismatch(MetaflowException):
+    headline = "Run ID mismatch"
 
 
-def _with_schedule_timezone_marker(definition_json, timezone):
-    """Preserve metaflow.schedule_timezone in definition JSON until cleanup."""
-    if not isinstance(definition_json, str) or not timezone:
-        return definition_json
-    try:
-        parsed = json.loads(definition_json)
-        start_name = parsed.get("StartAt", "start")
-        params = parsed["States"][start_name]["Parameters"]["Parameters"]
-        if isinstance(params, dict):
-            params["metaflow.schedule_timezone"] = timezone
-            return json.dumps(parsed, indent=4)
-    except (ValueError, TypeError, KeyError, AttributeError):
-        pass
-    return definition_json
+class IncorrectMetadataServiceVersion(MetaflowException):
+    headline = "Incorrect version for metaflow service"
 
 
-class StepFunctions(object):
-    def __init__(
-        self,
-        name,
-        graph,
-        flow,
-        code_package_metadata,
-        code_package_sha,
-        code_package_url,
-        production_token,
-        metadata,
-        flow_datastore,
-        environment,
-        event_logger,
-        monitor,
-        tags=None,
-        aws_batch_tags=None,
-        namespace=None,
-        username=None,
-        max_workers=None,
-        workflow_timeout=None,
-        is_project=False,
-        use_distributed_map=False,
-        compress_state_machine=False,
-    ):
-        self.name = name
-        self.graph = graph
-        self.flow = flow
-        self.code_package_metadata = code_package_metadata
-        self.code_package_sha = code_package_sha
-        self.code_package_url = code_package_url
-        self.production_token = production_token
-        self.metadata = metadata
-        self.flow_datastore = flow_datastore
-        self.environment = environment
-        self.event_logger = event_logger
-        self.monitor = monitor
-        self.tags = tags
-        self.aws_batch_tags = aws_batch_tags or {}
-        self.namespace = namespace
-        self.username = username
-        self.max_workers = max_workers
-        self.workflow_timeout = workflow_timeout
-        self.config_parameters = self._process_config_parameters()
+class StepFunctionsStateMachineNameTooLong(MetaflowException):
+    headline = "AWS Step Functions state machine name too long"
 
-        # https://aws.amazon.com/blogs/aws/step-functions-distributed-map-a-serverless-solution-for-large-scale-parallel-data-processing/
-        self.use_distributed_map = use_distributed_map
 
-        # S3 command upload configuration
-        self.compress_state_machine = compress_state_machine
+@click.group()
+def cli():
+    pass
 
-        self._client = StepFunctionsClient()
-        self._workflow = self._compile()
-        self._cron = self._cron()
-        self._timezone = self._timezone()
-        self._had_scheduler = False
-        self._preserved_schedule_timezone = None
-        self._log_execution_history = False
-        self._state_machine_arn = None
 
-    def to_json(self):
-        return self._workflow.to_json(pretty=True)
+@cli.group(help="Commands related to AWS Step Functions.")
+@click.option(
+    "--name",
+    default=None,
+    type=str,
+    help="State Machine name. The flow name is used instead "
+    "if this option is not specified",
+)
+@click.pass_obj
+def step_functions(obj, name=None):
+    obj.check(obj.graph, obj.flow, obj.environment, pylint=obj.pylint)
+    (
+        obj.state_machine_name,
+        obj.token_prefix,
+        obj.is_project,
+    ) = resolve_state_machine_name(obj, name)
 
-    def trigger_explanation(self):
-        if self._cron:
-            # Sometime in the future, we should vendor (or write) a utility
-            # that can translate cron specifications into a human-readable
-            # format and push to the user for a better UX, someday.
-            if self._timezone:
-                return (
-                    "This workflow triggers automatically "
-                    "via a cron schedule *%s* (timezone *%s*) defined in AWS EventBridge Scheduler."
-                    % (self.event_bridge_rule, self._timezone)
-                )
-            return (
-                "This workflow triggers automatically "
-                "via a cron schedule *%s* defined in AWS EventBridge."
-                % self.event_bridge_rule
-            )
-        else:
-            return "No triggers defined. " "You need to launch this workflow manually."
 
-    def deploy(self, log_execution_history):
-        if SFN_IAM_ROLE is None:
-            raise StepFunctionsException(
-                "No IAM role found for AWS Step "
-                "Functions. You can create one "
-                "following the instructions listed at "
-                "*https://docs.outerbounds.com/enginee"
-                "ring/deployment/aws-managed/cloudform"
-                "ation/* and "
-                "re-configure Metaflow using "
-                "*metaflow configure aws* on your "
-                "terminal."
-            )
-        if log_execution_history:
-            if SFN_EXECUTION_LOG_GROUP_ARN is None:
-                raise StepFunctionsException(
-                    "No AWS CloudWatch Logs log "
-                    "group ARN found for emitting "
-                    "state machine execution logs for "
-                    "your workflow. You can set it in "
-                    "your environment by using the "
-                    "METAFLOW_SFN_EXECUTION_LOG_GROUP_ARN "
-                    "environment variable."
-                )
-        self._log_execution_history = log_execution_history
-        self._preserved_schedule_timezone = None
-        self._had_scheduler = False
-        try:
-            if not self._cron or not self._timezone:
-                self._preserved_schedule_timezone = _get_schedule_timezone_marker(
-                    self._client.get(self.name)
-                )
-                self._had_scheduler = self._preserved_schedule_timezone is not None
-            definition = self.to_json()
-            if self._preserved_schedule_timezone is not None:
-                definition = _with_schedule_timezone_marker(
-                    definition, self._preserved_schedule_timezone
-                )
-            self._state_machine_arn = self._client.push(
-                name=self.name,
-                definition=definition,
-                role_arn=SFN_IAM_ROLE,
-                log_execution_history=log_execution_history,
-            )
-        except Exception as e:
-            raise StepFunctionsException(repr(e))
-
-    def schedule(self):
-        # Scheduling is currently enabled via AWS Event Bridge.
-        if EVENTS_SFN_ACCESS_IAM_ROLE is None:
-            raise StepFunctionsSchedulingException(
-                "No IAM role found for AWS "
-                "Events Bridge. You can "
-                "create one following the "
-                "instructions listed at "
-                "*https://docs.outerboun"
-                "ds.com/engineering/depl"
-                "oyment/aws-managed/clou"
-                "dformation/* and "
-                "re-configure Metaflow "
-                "using *metaflow configure "
-                "aws* on your terminal."
-            )
-        try:
-            self.event_bridge_rule = (
-                EventBridgeClient(self.name)
-                .cron(self._cron)
-                .timezone(self._timezone)
-                .require_scheduler_cleanup(getattr(self, "_had_scheduler", False))
-                .role_arn(EVENTS_SFN_ACCESS_IAM_ROLE)
-                .state_machine_arn(self._state_machine_arn)
-                .schedule()
-            )
-            if getattr(self, "_had_scheduler", False) and (
-                not self._cron or not self._timezone
-            ):
-                # Drop the temporary timezone marker only after Scheduler cleanup.
-                self._client.push(
-                    name=self.name,
-                    definition=self.to_json(),
-                    role_arn=SFN_IAM_ROLE,
-                    log_execution_history=getattr(
-                        self, "_log_execution_history", False
-                    ),
-                )
-                self._had_scheduler = False
-                self._preserved_schedule_timezone = None
-        except Exception as e:
-            raise StepFunctionsSchedulingException(repr(e))
-
-    @classmethod
-    def delete(cls, name):
-        client = StepFunctionsClient()
-        had_scheduler = _uses_scheduler_in_deployment(client.get(name))
-        # Always attempt to delete the event bridge schedule/rule.
-        schedule_deleted = (
-            EventBridgeClient(name)
-            .require_scheduler_cleanup(had_scheduler)
-            .delete()
-        )
-
-        sfn_deleted = client.delete(name)
-
-        if sfn_deleted is None:
-            raise StepFunctionsException(
-                "The workflow *%s* doesn't exist on AWS Step Functions." % name
+@step_functions.command(
+    help="Deploy a new version of this workflow to " "AWS Step Functions."
+)
+@click.option(
+    "--authorize",
+    default=None,
+    help="Authorize using this production token. You need this "
+    "when you are re-deploying an existing flow for the first "
+    "time. The token is cached in METAFLOW_HOME, so you only "
+    "need to specify this once.",
+)
+@click.option(
+    "--generate-new-token",
+    is_flag=True,
+    help="Generate a new production token for this flow. "
+    "This will move the production flow to a new "
+    "namespace.",
+)
+@click.option(
+    "--new-token",
+    "given_token",
+    default=None,
+    help="Use the given production token for this flow. "
+    "This will move the production flow to the given "
+    "namespace.",
+)
+@click.option(
+    "--tag",
+    "tags",
+    multiple=True,
+    default=None,
+    help="Annotate all objects produced by AWS Step Functions runs "
+    "with the given tag. You can specify this option multiple "
+    "times to attach multiple tags.",
+)
+@click.option(
+    "--aws-batch-tag",
+    "aws_batch_tags",
+    multiple=True,
+    default=None,
+    help="AWS Batch tags.",
+)
+@click.option(
+    "--namespace",
+    "user_namespace",
+    default=None,
+    help="Change the namespace from the default (production token) "
+    "to the given tag. See run --help for more information.",
+)
+@click.option(
+    "--only-json",
+    is_flag=True,
+    default=False,
+    help="Only print out JSON sent to AWS Step Functions. Do not " "deploy anything.",
+)
+@click.option(
+    "--max-workers",
+    default=100,
+    show_default=True,
+    help="Maximum number of parallel processes.",
+)
+@click.option(
+    "--workflow-timeout", default=None, type=int, help="Workflow timeout in seconds."
+)
+@click.option(
+    "--log-execution-history",
+    is_flag=True,
+    help="Log AWS Step Functions execution history to AWS CloudWatch "
+    "Logs log group.",
+)
+@click.option(
+    "--use-distributed-map/--no-use-distributed-map",
+    is_flag=True,
+    help="Use AWS Step Functions Distributed Map instead of Inline Map for "
+    "defining foreach tasks in Amazon State Language.",
+)
+@click.option(
+    "--compress-state-machine/--no-compress-state-machine",
+    is_flag=True,
+    default=SFN_COMPRESS_STATE_MACHINE,
+    help="Offload Batch commands to S3 to keep within AWS service limits "
+    "(e.g. ContainerOverrides length limit or maximum size of state machine definition), "
+    "thereby reducing the size of the state machine.",
+)
+@click.option(
+    "--deployer-attribute-file",
+    default=None,
+    show_default=True,
+    type=str,
+    help="Write the workflow name to the file specified. Used internally for Metaflow's Deployer API.",
+    hidden=True,
+)
+@click.pass_obj
+def create(
+    obj,
+    tags=None,
+    aws_batch_tags=None,
+    user_namespace=None,
+    only_json=False,
+    authorize=None,
+    generate_new_token=False,
+    given_token=None,
+    max_workers=None,
+    workflow_timeout=None,
+    log_execution_history=False,
+    use_distributed_map=False,
+    compress_state_machine=False,
+    deployer_attribute_file=None,
+):
+    for node in obj.graph:
+        if any([d.name == "slurm" for d in node.decorators]):
+            raise MetaflowException(
+                "Step *%s* is marked for execution on Slurm with AWS Step Functions which isn't currently supported."
+                % node.name
             )
 
-        return schedule_deleted, sfn_deleted
-
-    @classmethod
-    def terminate(cls, flow_name, name):
-        client = StepFunctionsClient()
-        execution_arn, _, _, _ = cls.get_execution(flow_name, name)
-        response = client.terminate_execution(execution_arn)
-        return response
-
-    @classmethod
-    def trigger(cls, name, parameters):
-        try:
-            state_machine = StepFunctionsClient().get(name)
-        except Exception as e:
-            raise StepFunctionsException(repr(e))
-        if state_machine is None:
-            raise StepFunctionsException(
-                "The workflow *%s* doesn't exist "
-                "on AWS Step Functions. Please "
-                "deploy your flow first." % name
-            )
-
-        # Dump parameters into `Parameters` input field.
-        input = json.dumps({"Parameters": json.dumps(parameters)})
-        # AWS Step Functions limits input to be 32KiB, but AWS Batch
-        # has its own limitation of 30KiB for job specification length.
-        # Reserving 10KiB for rest of the job specification leaves 20KiB
-        # for us, which should be enough for most use cases for now.
-        if len(input) > 20480:
-            raise StepFunctionsException(
-                "Length of parameter names and "
-                "values shouldn't exceed 20480 as "
-                "imposed by AWS Step Functions."
-            )
-        try:
-            state_machine_arn = state_machine.get("stateMachineArn")
-            return StepFunctionsClient().trigger(state_machine_arn, input)
-        except Exception as e:
-            raise StepFunctionsException(repr(e))
-
-    @classmethod
-    def list(cls, name, states):
-        try:
-            state_machine = StepFunctionsClient().get(name)
-        except Exception as e:
-            raise StepFunctionsException(repr(e))
-        if state_machine is None:
-            raise StepFunctionsException(
-                "The workflow *%s* doesn't exist " "on AWS Step Functions." % name
-            )
-        try:
-            state_machine_arn = state_machine.get("stateMachineArn")
-            return StepFunctionsClient().list_executions(state_machine_arn, states)
-        except Exception as e:
-            raise StepFunctionsException(repr(e))
-
-    @classmethod
-    def get_existing_deployment(cls, name):
-        workflow = StepFunctionsClient().get(name)
-        if workflow is not None:
-            try:
-                definition = json.loads(workflow["definition"])
-                start_state_name = definition.get("StartAt", "start")
-                start = definition["States"][start_state_name]
-                parameters = start["Parameters"]["Parameters"]
-                return parameters.get("metaflow.owner"), parameters.get(
-                    "metaflow.production_token"
-                )
-            except KeyError:
-                raise StepFunctionsException(
-                    "An existing non-metaflow "
-                    "workflow with the same name as "
-                    "*%s* already exists in AWS Step "
-                    "Functions. Please modify the "
-                    "name of this flow or delete your "
-                    "existing workflow on AWS Step "
-                    "Functions." % name
-                )
-        return None
-
-    @classmethod
-    def get_execution(cls, state_machine_name, name):
-        client = StepFunctionsClient()
-        try:
-            state_machine = client.get(state_machine_name)
-        except Exception as e:
-            raise StepFunctionsException(repr(e))
-        if state_machine is None:
-            raise StepFunctionsException(
-                "The state machine *%s* doesn't exist on AWS Step Functions."
-                % state_machine_name
-            )
-        try:
-            state_machine_arn = state_machine.get("stateMachineArn")
-            definition = json.loads(state_machine.get("definition"))
-            start_state_name = definition.get("StartAt", "start")
-            # Explicit guards rather than chained .get() so we produce
-            # readable errors if the state machine has an unexpected shape
-            # (e.g., deployed by something other than Metaflow).
-            states = definition.get("States") or {}
-            start_state = states.get(start_state_name)
-            if start_state is None:
-                raise StepFunctionsException(
-                    "State machine *%s* has no state named *%s* in its "
-                    "States block." % (state_machine_name, start_state_name)
-                )
-            environment_vars = (
-                start_state.get("Parameters", {})
-                .get("ContainerOverrides", {})
-                .get("Environment", [])
-            )
-            parameters = {
-                item.get("Name"): item.get("Value") for item in environment_vars
-            }
-            executions = client.list_executions(state_machine_arn, states=["RUNNING"])
-            for execution in executions:
-                if execution.get("name") == name:
-                    try:
-                        return (
-                            execution.get("executionArn"),
-                            parameters.get("METAFLOW_OWNER"),
-                            parameters.get("METAFLOW_PRODUCTION_TOKEN"),
-                            parameters.get("SFN_STATE_MACHINE"),
-                        )
-                    except KeyError:
-                        raise StepFunctionsException(
-                            "A non-metaflow workflow *%s* already exists in AWS Step Functions."
-                            % name
-                        )
-            return None
-        except Exception as e:
-            raise StepFunctionsException(repr(e))
-
-    def _compile(self):
-        if self.flow._flow_decorators.get("trigger") or self.flow._flow_decorators.get(
-            "trigger_on_finish"
-        ):
-            raise StepFunctionsException(
-                "Deploying flows with @trigger or @trigger_on_finish decorator(s) "
-                "to AWS Step Functions is not supported currently."
-            )
-
-        if self.flow._flow_decorators.get("exit_hook"):
-            raise StepFunctionsException(
-                "Deploying flows with the @exit_hook decorator "
-                "to AWS Step Functions is not currently supported."
-            )
-
-        # Visit every node of the flow and recursively build the state machine.
-        def _visit(node, workflow, exit_node=None):
-            if node.parallel_foreach:
-                raise StepFunctionsException(
-                    "Deploying flows with @parallel decorator(s) "
-                    "to AWS Step Functions is not supported currently."
-                )
-
-            if node.type == "split-switch":
-                raise StepFunctionsException(
-                    "Deploying flows with switch statement "
-                    "to AWS Step Functions is not supported currently."
-                )
-
-            # Assign an AWS Batch job to the AWS Step Functions state
-            # and pass the intermediate state by exposing `JobId` and
-            # `Parameters` to the child job(s) as outputs. `Index` and
-            # `SplitParentTaskId` are populated optionally, when available.
-
-            # We can't modify the names of keys in AWS Step Functions aside
-            # from a blessed few which are set as `Parameters` for the Map
-            # state. That's why even though `JobId` refers to the parent task
-            # id, we can't call it as such. Similar situation for `Parameters`.
-            state = (
-                State(node.name)
-                .batch(self._batch(node))
-                .output_path(
-                    "$.['JobId', " "'Parameters', " "'Index', " "'SplitParentTaskId']"
-                )
-            )
-            # End the (sub)workflow if we have reached the end of the flow or
-            # the parent step of matching_join of the sub workflow.
-            if node.type == "end" or exit_node in node.out_funcs:
-                workflow.add_state(state.end())
-            # Continue linear assignment within the (sub)workflow if the node
-            # doesn't branch or fork.
-            elif node.type in ("start", "linear", "join"):
-                workflow.add_state(state.next(node.out_funcs[0]))
-                _visit(self.graph[node.out_funcs[0]], workflow, exit_node)
-            # Create a `Parallel` state and assign sub workflows if the node
-            # branches out.
-            elif node.type == "split":
-                branch_name = hashlib.sha224(
-                    "&".join(node.out_funcs).encode("utf-8")
-                ).hexdigest()
-                workflow.add_state(state.next(branch_name))
-                branch = Parallel(branch_name).next(node.matching_join)
-                # Generate as many sub workflows as branches and recurse.
-                for n in node.out_funcs:
-                    branch.branch(
-                        _visit(
-                            self.graph[n], Workflow(n).start_at(n), node.matching_join
-                        )
-                    )
-                workflow.add_state(branch)
-                # Continue the traversal from the matching_join.
-                _visit(self.graph[node.matching_join], workflow, exit_node)
-            # Create a `Map` state and assign sub workflow if the node forks.
-            elif node.type == "foreach":
-                # Fetch runtime cardinality via an AWS DynamoDb Get call before
-                # configuring the node
-                cardinality_state_name = "#%s" % node.out_funcs[0]
-                workflow.add_state(state.next(cardinality_state_name))
-                cardinality_state = (
-                    State(cardinality_state_name)
-                    .dynamo_db(SFN_DYNAMO_DB_TABLE, "$.JobId", "for_each_cardinality")
-                    .result_path("$.Result")
-                )
-                iterator_name = "*%s" % node.out_funcs[0]
-                workflow.add_state(cardinality_state.next(iterator_name))
-                workflow.add_state(
-                    Map(iterator_name)
-                    .items_path("$.Result.Item.for_each_cardinality.NS")
-                    .parameter("JobId.$", "$.JobId")
-                    .parameter("SplitParentTaskId.$", "$.JobId")
-                    .parameter("Parameters.$", "$.Parameters")
-                    .parameter("Index.$", "$$.Map.Item.Value")
-                    .next(
-                        "%s_*GetManifest" % iterator_name
-                        if self.use_distributed_map
-                        else node.matching_join
-                    )
-                    .iterator(
-                        _visit(
-                            self.graph[node.out_funcs[0]],
-                            Workflow(node.out_funcs[0])
-                            .start_at(node.out_funcs[0])
-                            .mode(
-                                "DISTRIBUTED" if self.use_distributed_map else "INLINE"
-                            ),
-                            node.matching_join,
-                        )
-                    )
-                    .max_concurrency(self.max_workers)
-                    # AWS Step Functions has a short coming for DistributedMap at the
-                    # moment that does not allow us to subset the output of for-each
-                    # to just a single element. We have to rely on a rather terrible
-                    # hack and resort to using ResultWriter to write the state to
-                    # Amazon S3 and process it in another task. But, well what can we
-                    # do...
-                    .result_writer(
-                        *(
-                            (
-                                (
-                                    SFN_S3_DISTRIBUTED_MAP_OUTPUT_PATH[len("s3://") :]
-                                    if SFN_S3_DISTRIBUTED_MAP_OUTPUT_PATH.startswith(
-                                        "s3://"
-                                    )
-                                    else SFN_S3_DISTRIBUTED_MAP_OUTPUT_PATH
-                                ).split("/", 1)
-                                + [""]
-                            )[:2]
-                            if self.use_distributed_map
-                            else (None, None)
-                        )
-                    )
-                    .output_path("$" if self.use_distributed_map else "$.[0]")
-                )
-                if self.use_distributed_map:
-                    workflow.add_state(
-                        State("%s_*GetManifest" % iterator_name)
-                        .resource("arn:aws:states:::aws-sdk:s3:getObject")
-                        .parameter("Bucket.$", "$.ResultWriterDetails.Bucket")
-                        .parameter("Key.$", "$.ResultWriterDetails.Key")
-                        .next("%s_*Map" % iterator_name)
-                        .result_selector("Body.$", "States.StringToJson($.Body)")
-                    )
-                    workflow.add_state(
-                        Map("%s_*Map" % iterator_name)
-                        .iterator(
-                            Workflow("%s_*PassWorkflow" % iterator_name)
-                            .mode("DISTRIBUTED")
-                            .start_at("%s_*Pass" % iterator_name)
-                            .add_state(
-                                Pass("%s_*Pass" % iterator_name)
-                                .end()
-                                .parameter("Output.$", "States.StringToJson($.Output)")
-                                .output_path("$.Output")
-                            )
-                        )
-                        .next(node.matching_join)
-                        .max_concurrency(1000)
-                        .item_reader(
-                            JSONItemReader()
-                            .resource("arn:aws:states:::s3:getObject")
-                            .parameter("Bucket.$", "$.Body.DestinationBucket")
-                            .parameter("Key.$", "$.Body.ResultFiles.SUCCEEDED[0].Key")
-                        )
-                        .output_path("$.[0]")
-                    )
-
-                # Continue the traversal from the matching_join.
-                _visit(self.graph[node.matching_join], workflow, exit_node)
-            # We shouldn't ideally ever get here.
-            else:
-                raise StepFunctionsException(
-                    "Node type *%s* for  step *%s* "
-                    "is not currently supported by "
-                    "AWS Step Functions." % (node.type, node.name)
-                )
-            return workflow
-
-        workflow = Workflow(self.name).start_at(self.graph.start_step)
-        if self.workflow_timeout:
-            workflow.timeout_seconds(self.workflow_timeout)
-        return _visit(self.graph[self.graph.start_step], workflow)
-
-    def _cron(self):
-        schedule = self.flow._flow_decorators.get("schedule")
-        if schedule:
-            return schedule[0].schedule
-        return None
-
-    def _timezone(self):
-        schedule = self.flow._flow_decorators.get("schedule")
-        if schedule and schedule[0].schedule is not None:
-            tz = schedule[0].timezone
-            if tz is not None:
-                if not isinstance(tz, str) or not tz.strip():
-                    raise StepFunctionsException(
-                        "Invalid timezone *%s* for @schedule. "
-                        "Specify a valid IANA timezone name (e.g. America/New_York)."
-                        % (tz,)
-                    )
-                return tz.strip()
-        return None
-
-    def _process_parameters(self):
-        parameters = []
-        has_schedule = self._cron() is not None
-        seen = set()
-        for var, param in self.flow._get_parameters():
-            # Throw an exception if the parameter is specified twice.
-            norm = param.name.lower()
-            if norm in seen:
-                raise MetaflowException(
-                    "Parameter *%s* is specified twice. "
-                    "Note that parameter names are "
-                    "case-insensitive." % param.name
-                )
-            seen.add(norm)
-            # NOTE: We skip config parameters as these do not have dynamic values,
-            # and need to be treated differently.
-            if param.IS_CONFIG_PARAMETER:
-                continue
-
-            is_required = param.kwargs.get("required", False)
-            # Throw an exception if a schedule is set for a flow with required
-            # parameters with no defaults. We currently don't have any notion
-            # of data triggers in AWS Event Bridge.
-            if "default" not in param.kwargs and is_required and has_schedule:
-                raise MetaflowException(
-                    "The parameter *%s* does not have a "
-                    "default and is required. Scheduling "
-                    "such parameters via AWS Event Bridge "
-                    "is not currently supported." % param.name
-                )
-            value = deploy_time_eval(param.kwargs.get("default"))
-            parameters.append(dict(name=param.name, value=value))
-        return parameters
-
-    def _process_config_parameters(self):
-        parameters = []
-        seen = set()
-        for var, param in self.flow._get_parameters():
-            if not param.IS_CONFIG_PARAMETER:
-                continue
-            # Throw an exception if the parameter is specified twice.
-            norm = param.name.lower()
-            if norm in seen:
-                raise MetaflowException(
-                    "Parameter *%s* is specified twice. "
-                    "Note that parameter names are "
-                    "case-insensitive." % param.name
-                )
-            seen.add(norm)
-
-            parameters.append(
-                dict(name=param.name, kv_name=ConfigInput.make_key_name(param.name))
-            )
-        return parameters
-
-    def _batch(self, node):
-        attrs = {
-            # metaflow.user is only used for setting the AWS Job Name.
-            # Since job executions are no longer tied to a specific user
-            # identity, we will just set their user to `SFN`. We still do need
-            # access to the owner of the workflow for production tokens, which
-            # we can stash in metaflow.owner.
-            "metaflow.user": "SFN",
-            "metaflow.owner": self.username,
-            "metaflow.flow_name": self.flow.name,
-            "metaflow.step_name": node.name,
-            # Unfortunately we can't set the task id here since AWS Step
-            # Functions lacks any notion of run-scoped task identifiers. We
-            # instead co-opt the AWS Batch job id as the task id. This also
-            # means that the AWS Batch job name will have missing fields since
-            # the job id is determined at job execution, but since the job id is
-            # part of the job description payload, we don't lose much except for
-            # a few ugly looking black fields in the AWS Batch UI.
-            # Also, unfortunately we can't set the retry count since
-            # `$$.State.RetryCount` resolves to an int dynamically and
-            # AWS Batch job specification only accepts strings. We handle
-            # retries/catch within AWS Batch to get around this limitation.
-            # And, we also cannot set the run id here since the run id maps to
-            # the execution name of the AWS Step Functions State Machine, which
-            # is different when executing inside a distributed map. We set it once
-            # in the start step and move it along to be consumed by all the children.
-            "metaflow.version": self.environment.get_environment_info()[
-                "metaflow_version"
-            ],
-            # We rely on step names and task ids of parent steps to construct
-            # input paths for a task. Since the only information we can pass
-            # between states (via `InputPath` and `ResultPath`) in AWS Step
-            # Functions is the job description, we run the risk of exceeding
-            # 32K state size limit rather quickly if we don't filter the job
-            # description to a minimal set of fields. Unfortunately, the partial
-            # `JsonPath` implementation within AWS Step Functions makes this
-            # work a little non-trivial; it doesn't like dots in keys, so we
-            # have to add the field again.
-            # This pattern is repeated in a lot of other places, where we use
-            # AWS Batch parameters to store AWS Step Functions state
-            # information, since this field is the only field in the AWS Batch
-            # specification that allows us to set key-values.
-            "step_name": node.name,
-        }
-
-        # Store production token within the `start` step, so that subsequent
-        # `step-functions create` calls can perform a rudimentary authorization
-        # check.
-        if node.name == self.graph.start_step:
-            attrs["metaflow.production_token"] = self.production_token
-            if self._cron() and self._timezone():
-                attrs["metaflow.schedule_timezone"] = self._timezone()
-
-        # Add env vars from the optional @environment decorator.
-        env_deco = [deco for deco in node.decorators if deco.name == "environment"]
-        env = {}
-        if env_deco:
-            env = env_deco[0].attributes["vars"].copy()
-
-        # add METAFLOW_S3_ENDPOINT_URL
-        if S3_ENDPOINT_URL is not None:
-            env["METAFLOW_S3_ENDPOINT_URL"] = S3_ENDPOINT_URL
-
-        if node.name == self.graph.start_step:
-            # metaflow.run_id maps to AWS Step Functions State Machine Execution in all
-            # cases except for when within a for-each construct that relies on
-            # Distributed Map. To work around this issue, we pass the run id from the
-            # start step to all subsequent tasks.
-            attrs["metaflow.run_id.$"] = "$$.Execution.Name"
-
-            # Initialize parameters for the flow in the `start` step.
-            parameters = self._process_parameters()
-            if parameters:
-                # Get user-defined parameters from State Machine Input.
-                # Since AWS Step Functions doesn't allow for optional inputs
-                # currently, we have to unfortunately place an artificial
-                # constraint that every parameterized workflow needs to include
-                # `Parameters` as a key in the input to the workflow.
-                # `step-functions trigger` already takes care of this
-                # requirement, but within the UI, the users will be required to
-                # specify an input with key as `Parameters` and value as a
-                # stringified json of the actual parameters -
-                # {"Parameters": "{\"alpha\": \"beta\"}"}
-                env["METAFLOW_PARAMETERS"] = "$.Parameters"
-                default_parameters = {}
-                for parameter in parameters:
-                    if parameter["value"] is not None:
-                        default_parameters[parameter["name"]] = parameter["value"]
-                # Dump the default values specified in the flow.
-                env["METAFLOW_DEFAULT_PARAMETERS"] = json.dumps(default_parameters)
-            # `start` step has no upstream input dependencies aside from
-            # parameters.
-            input_paths = None
-        else:
-            # We need to rely on the `InputPath` of the AWS Step Functions
-            # specification to grab task ids and the step names of the parent
-            # to properly construct input_paths at runtime. Thanks to the
-            # JsonPath-foo embedded in the parent states, we have this
-            # information easily available.
-
-            if node.parallel_foreach:
-                raise StepFunctionsException(
-                    "Parallel steps are not supported yet with AWS step functions."
-                )
-
-            # Handle foreach join.
-            if (
-                node.type == "join"
-                and self.graph[node.split_parents[-1]].type == "foreach"
-            ):
-                input_paths = (
-                    "sfn-${METAFLOW_RUN_ID}/%s/:"
-                    "${METAFLOW_PARENT_TASK_IDS}" % node.in_funcs[0]
-                )
-                # Unfortunately, AWS Batch only allows strings as value types
-                # in its specification, and we don't have any way to concatenate
-                # the task ids array from the parent steps within AWS Step
-                # Functions and pass it down to AWS Batch. We instead have to
-                # rely on publishing the state to DynamoDb and fetching it back
-                # in within the AWS Batch entry point to set
-                # `METAFLOW_PARENT_TASK_IDS`. The state is scoped to the parent
-                # foreach task `METAFLOW_SPLIT_PARENT_TASK_ID`. We decided on
-                # AWS DynamoDb and not AWS Lambdas, because deploying and
-                # debugging Lambdas would be a nightmare as far as OSS support
-                # is concerned.
-                env["METAFLOW_SPLIT_PARENT_TASK_ID"] = (
-                    "$.Parameters.split_parent_task_id_%s" % node.split_parents[-1]
-                )
-                # Inherit the run id from the parent and pass it along to children.
-                attrs["metaflow.run_id.$"] = "$.Parameters.['metaflow.run_id']"
-            else:
-                # Set appropriate environment variables for runtime replacement.
-                if len(node.in_funcs) == 1:
-                    input_paths = (
-                        "sfn-${METAFLOW_RUN_ID}/%s/${METAFLOW_PARENT_TASK_ID}"
-                        % node.in_funcs[0]
-                    )
-                    env["METAFLOW_PARENT_TASK_ID"] = "$.JobId"
-                    # Inherit the run id from the parent and pass it along to children.
-                    attrs["metaflow.run_id.$"] = "$.Parameters.['metaflow.run_id']"
-                else:
-                    # Generate the input paths in a quasi-compressed format.
-                    # See util.decompress_list for why this is written the way
-                    # it is.
-                    input_paths = "sfn-${METAFLOW_RUN_ID}:" + ",".join(
-                        "/${METAFLOW_PARENT_%s_STEP}/"
-                        "${METAFLOW_PARENT_%s_TASK_ID}" % (idx, idx)
-                        for idx, _ in enumerate(node.in_funcs)
-                    )
-                    # Inherit the run id from the parent and pass it along to children.
-                    attrs["metaflow.run_id.$"] = "$.[0].Parameters.['metaflow.run_id']"
-                    for idx, _ in enumerate(node.in_funcs):
-                        env["METAFLOW_PARENT_%s_TASK_ID" % idx] = "$.[%s].JobId" % idx
-                        env["METAFLOW_PARENT_%s_STEP" % idx] = (
-                            "$.[%s].Parameters.step_name" % idx
-                        )
-            env["METAFLOW_INPUT_PATHS"] = input_paths
-
-            if node.is_inside_foreach:
-                # Set the task id of the parent job of the foreach split in
-                # our favorite dumping ground, the AWS Batch attrs. For
-                # subsequent descendent tasks, this attrs blob becomes the
-                # input to those descendent tasks. We set and propagate the
-                # task ids pointing to split_parents through every state.
-                if any(self.graph[n].type == "foreach" for n in node.in_funcs):
-                    attrs["split_parent_task_id_%s.$" % node.split_parents[-1]] = (
-                        "$.SplitParentTaskId"
-                    )
-                    for parent in node.split_parents[:-1]:
-                        if self.graph[parent].type == "foreach":
-                            attrs["split_parent_task_id_%s.$" % parent] = (
-                                "$.Parameters.split_parent_task_id_%s" % parent
-                            )
-                elif node.type == "join":
-                    if self.graph[node.split_parents[-1]].type == "foreach":
-                        # A foreach join only gets one set of input from the
-                        # parent tasks. We filter the Map state to only output
-                        # `$.[0]`, since we don't need any of the other outputs,
-                        # that information is available to us from AWS DynamoDB.
-                        # This has a nice side effect of making our foreach
-                        # splits infinitely scalable because otherwise we would
-                        # be bounded by the 32K state limit for the outputs. So,
-                        # instead of referencing `Parameters` fields by index
-                        # (like in `split`), we can just reference them
-                        # directly.
-                        attrs["split_parent_task_id_%s.$" % node.split_parents[-1]] = (
-                            "$.Parameters.split_parent_task_id_%s"
-                            % node.split_parents[-1]
-                        )
-                        for parent in node.split_parents[:-1]:
-                            if self.graph[parent].type == "foreach":
-                                attrs["split_parent_task_id_%s.$" % parent] = (
-                                    "$.Parameters.split_parent_task_id_%s" % parent
-                                )
-                    else:
-                        for parent in node.split_parents:
-                            if self.graph[parent].type == "foreach":
-                                attrs["split_parent_task_id_%s.$" % parent] = (
-                                    "$.[0].Parameters.split_parent_task_id_%s" % parent
-                                )
-                else:
-                    for parent in node.split_parents:
-                        if self.graph[parent].type == "foreach":
-                            attrs["split_parent_task_id_%s.$" % parent] = (
-                                "$.Parameters.split_parent_task_id_%s" % parent
-                            )
-
-                # Set `METAFLOW_SPLIT_PARENT_TASK_ID_FOR_FOREACH_JOIN` if the
-                # next transition is to a foreach join, so that the
-                # stepfunctions decorator can write the mapping for input path
-                # to DynamoDb.
-                if any(
-                    self.graph[n].type == "join"
-                    and self.graph[self.graph[n].split_parents[-1]].type == "foreach"
-                    for n in node.out_funcs
-                ):
-                    env["METAFLOW_SPLIT_PARENT_TASK_ID_FOR_FOREACH_JOIN"] = attrs[
-                        "split_parent_task_id_%s.$"
-                        % self.graph[node.out_funcs[0]].split_parents[-1]
-                    ]
-
-                # Set ttl for the values we set in AWS DynamoDB.
-                if node.type == "foreach":
-                    if self.workflow_timeout:
-                        env["METAFLOW_SFN_WORKFLOW_TIMEOUT"] = self.workflow_timeout
-
-            # Handle split index for for-each.
-            if any(self.graph[n].type == "foreach" for n in node.in_funcs):
-                env["METAFLOW_SPLIT_INDEX"] = "$.Index"
-
-        env["METAFLOW_CODE_URL"] = self.code_package_url
-        env["METAFLOW_FLOW_NAME"] = attrs["metaflow.flow_name"]
-        env["METAFLOW_STEP_NAME"] = attrs["metaflow.step_name"]
-        env["METAFLOW_RUN_ID"] = attrs["metaflow.run_id.$"]
-        env["METAFLOW_PRODUCTION_TOKEN"] = self.production_token
-        env["SFN_STATE_MACHINE"] = self.name
-        env["METAFLOW_OWNER"] = attrs["metaflow.owner"]
-        # Can't set `METAFLOW_TASK_ID` due to lack of run-scoped identifiers.
-        # We will instead rely on `AWS_BATCH_JOB_ID` as the task identifier.
-        # Can't set `METAFLOW_RETRY_COUNT` either due to integer casting issue.
-        metadata_env = self.metadata.get_runtime_environment("step-functions")
-        env.update(metadata_env)
-
-        metaflow_version = self.environment.get_environment_info()
-        metaflow_version["flow_name"] = self.graph.name
-        metaflow_version["production_token"] = self.production_token
-        env["METAFLOW_VERSION"] = json.dumps(metaflow_version)
-
-        # map config values
-        cfg_env = {param["name"]: param["kv_name"] for param in self.config_parameters}
-        if cfg_env:
-            env["METAFLOW_FLOW_CONFIG_VALUE"] = json.dumps(cfg_env)
-
-        # Set AWS DynamoDb Table Name for state tracking for for-eaches.
-        # There are three instances when metaflow runtime directly interacts
-        # with AWS DynamoDB.
-        #   1. To set the cardinality of `foreach`s (which are subsequently)
-        #      read prior to the instantiation of the Map state by AWS Step
-        #      Functions.
-        #   2. To set the input paths from the parent steps of a foreach join.
-        #   3. To read the input paths in a foreach join.
-        if (
-            node.type == "foreach"
-            or (
-                node.is_inside_foreach
-                and any(
-                    self.graph[n].type == "join"
-                    and self.graph[self.graph[n].split_parents[-1]].type == "foreach"
-                    for n in node.out_funcs
-                )
-            )
-            or (
-                node.type == "join"
-                and self.graph[node.split_parents[-1]].type == "foreach"
-            )
-        ):
-            if SFN_DYNAMO_DB_TABLE is None:
-                raise StepFunctionsException(
-                    "An AWS DynamoDB table is needed "
-                    "to support foreach in your flow. "
-                    "You can create one following the "
-                    "instructions listed at *https://a"
-                    "dmin-docs.metaflow.org/metaflow-o"
-                    "n-aws/deployment-guide/manual-dep"
-                    "loyment#scheduling* and "
-                    "re-configure Metaflow using "
-                    "*metaflow configure aws* on your "
-                    "terminal."
-                )
-            env["METAFLOW_SFN_DYNAMO_DB_TABLE"] = SFN_DYNAMO_DB_TABLE
-
-        # It makes no sense to set env vars to None (shows up as "None" string)
-        env = {k: v for k, v in env.items() if v is not None}
-
-        # Resolve AWS Batch resource requirements.
-        batch_deco = [deco for deco in node.decorators if deco.name == "batch"][0]
-        resources = {}
-        resources.update(batch_deco.attributes)
-        # Resolve retry strategy.
-        user_code_retries, total_retries = self._get_retries(node)
-
-        task_spec = {
-            "flow_name": attrs["metaflow.flow_name"],
-            "step_name": attrs["metaflow.step_name"],
-            "run_id": "sfn-$METAFLOW_RUN_ID",
-            # Use AWS Batch job identifier as the globally unique
-            # task identifier.
-            "task_id": "$AWS_BATCH_JOB_ID",
-            # Since retries are handled by AWS Batch, we can rely on
-            # AWS_BATCH_JOB_ATTEMPT as the job counter.
-            "retry_count": "$((AWS_BATCH_JOB_ATTEMPT-1))",
-        }
-        # merge batch tags supplied through step-fuctions CLI and ones defined in decorator
-        batch_tags = {**self.aws_batch_tags, **resources["aws_batch_tags"]}
-        return (
-            Batch(self.metadata, self.environment, self.flow_datastore)
-            .create_job(
-                step_name=node.name,
-                step_cli=self._step_cli(
-                    node, input_paths, self.code_package_url, user_code_retries
-                ),
-                task_spec=task_spec,
-                code_package_metadata=self.code_package_metadata,
-                code_package_sha=self.code_package_sha,
-                code_package_url=self.code_package_url,
-                code_package_ds=self.flow_datastore.TYPE,
-                image=resources["image"],
-                queue=resources["queue"],
-                iam_role=resources["iam_role"],
-                execution_role=resources["execution_role"],
-                cpu=resources["cpu"],
-                gpu=resources["gpu"],
-                memory=resources["memory"],
-                run_time_limit=batch_deco.run_time_limit,
-                shared_memory=resources["shared_memory"],
-                max_swap=resources["max_swap"],
-                swappiness=resources["swappiness"],
-                efa=resources["efa"],
-                use_tmpfs=resources["use_tmpfs"],
-                aws_batch_tags=batch_tags,
-                tmpfs_tempdir=resources["tmpfs_tempdir"],
-                tmpfs_size=resources["tmpfs_size"],
-                tmpfs_path=resources["tmpfs_path"],
-                inferentia=resources["inferentia"],
-                env=env,
-                attrs=attrs,
-                host_volumes=resources["host_volumes"],
-                efs_volumes=resources["efs_volumes"],
-                ephemeral_storage=resources["ephemeral_storage"],
-                log_driver=resources["log_driver"],
-                log_options=resources["log_options"],
-                offload_command_to_s3=self.compress_state_machine,
-                privileged=resources["privileged"],
-            )
-            .attempts(total_retries + 1)
-        )
-
-    def _get_retries(self, node):
-        max_user_code_retries = 0
-        max_error_retries = 0
-        # Different decorators may have different retrying strategies, so take
-        # the max of them.
-        for deco in node.decorators:
-            user_code_retries, error_retries = deco.step_task_retry_count()
-            max_user_code_retries = max(max_user_code_retries, user_code_retries)
-            max_error_retries = max(max_error_retries, error_retries)
-
-        return max_user_code_retries, max_user_code_retries + max_error_retries
-
-    def _step_cli(self, node, paths, code_package_url, user_code_retries):
-        cmds = []
-
-        script_name = os.path.basename(sys.argv[0])
-        executable = self.environment.executable(node.name)
-
-        if R.use_r():
-            entrypoint = [R.entrypoint()]
-        else:
-            entrypoint = [executable, script_name]
-
-        # Use AWS Batch job identifier as the globally unique task identifier.
-        task_id = "${AWS_BATCH_JOB_ID}"
-        top_opts_dict = {
-            "with": [
-                decorator.make_decorator_spec()
-                for decorator in node.decorators
-                if not decorator.statically_defined and decorator.inserted_by is None
-            ]
-        }
-        # FlowDecorators can define their own top-level options. They are
-        # responsible for adding their own top-level options and values through
-        # the get_top_level_options() hook. See similar logic in runtime.py.
-        for deco in flow_decorators(self.flow):
-            top_opts_dict.update(deco.get_top_level_options())
-
-        top_opts = list(dict_to_cli_options(top_opts_dict))
-
-        top_level = top_opts + [
-            "--quiet",
-            "--metadata=%s" % self.metadata.TYPE,
-            "--environment=%s" % self.environment.TYPE,
-            "--datastore=%s" % self.flow_datastore.TYPE,
-            "--datastore-root=%s" % self.flow_datastore.datastore_root,
-            "--event-logger=%s" % self.event_logger.TYPE,
-            "--monitor=%s" % self.monitor.TYPE,
-            "--no-pylint",
-            "--with=step_functions_internal",
-        ]
-
-        if node.name == self.graph.start_step:
-            # We need a separate unique ID for the special _parameters task
-            task_id_params = "%s-params" % task_id
-            # Export user-defined parameters into runtime environment
-            param_file = "".join(
-                random.choice(string.ascii_lowercase) for _ in range(10)
-            )
-            export_params = (
-                "python -m "
-                "metaflow.plugins.aws.step_functions.set_batch_environment "
-                "parameters %s && . `pwd`/%s" % (param_file, param_file)
-            )
-            params = (
-                entrypoint
-                + top_level
-                + [
-                    "init",
-                    "--run-id sfn-$METAFLOW_RUN_ID",
-                    "--task-id %s" % task_id_params,
-                ]
-            )
-            # Assign tags to run objects.
-            if self.tags:
-                params.extend("--tag %s" % tag for tag in self.tags)
-
-            # If the start step gets retried, we must be careful not to
-            # regenerate multiple parameters tasks. Hence, we check first if
-            # _parameters exists already.
-            exists = entrypoint + [
-                "dump",
-                "--max-value-size=0",
-                "sfn-${METAFLOW_RUN_ID}/_parameters/%s" % (task_id_params),
-            ]
-            cmd = "if ! %s >/dev/null 2>/dev/null; then %s && %s; fi" % (
-                " ".join(exists),
-                export_params,
-                " ".join(params),
-            )
-            cmds.append(cmd)
-            paths = "sfn-${METAFLOW_RUN_ID}/_parameters/%s" % (task_id_params)
-
-        if node.type == "join" and self.graph[node.split_parents[-1]].type == "foreach":
-            parent_tasks_file = "".join(
-                random.choice(string.ascii_lowercase) for _ in range(10)
-            )
-            export_parent_tasks = (
-                "python -m "
-                "metaflow.plugins.aws.step_functions.set_batch_environment "
-                "parent_tasks %s && . `pwd`/%s" % (parent_tasks_file, parent_tasks_file)
-            )
-            cmds.append(export_parent_tasks)
-
-        step = [
-            "step",
-            node.name,
-            "--run-id sfn-$METAFLOW_RUN_ID",
-            "--task-id %s" % task_id,
-            # Since retries are handled by AWS Batch, we can rely on
-            # AWS_BATCH_JOB_ATTEMPT as the job counter.
-            "--retry-count $((AWS_BATCH_JOB_ATTEMPT-1))",
-            "--max-user-code-retries %d" % user_code_retries,
-            "--input-paths %s" % paths,
-        ]
-        if any(self.graph[n].type == "foreach" for n in node.in_funcs):
-            # We set the `METAFLOW_SPLIT_INDEX` through JSONPath-foo
-            # to pass the state from the parent DynamoDb state for for-each.
-            step.append("--split-index $METAFLOW_SPLIT_INDEX")
-        if self.tags:
-            step.extend("--tag %s" % tag for tag in self.tags)
-        if self.namespace is not None:
-            step.append("--namespace=%s" % self.namespace)
-        cmds.append(" ".join(entrypoint + top_level + step))
-        return " && ".join(cmds)
-
-
-class Workflow(object):
-    def __init__(self, name):
-        self.name = name
-        tree = lambda: defaultdict(tree)
-        self.payload = tree()
-
-    def mode(self, mode):
-        self.payload["ProcessorConfig"] = {"Mode": mode}
-        if mode == "DISTRIBUTED":
-            self.payload["ProcessorConfig"]["ExecutionType"] = "STANDARD"
-        return self
-
-    def start_at(self, start_at):
-        self.payload["StartAt"] = start_at
-        return self
-
-    def add_state(self, state):
-        self.payload["States"][state.name] = state.payload
-        return self
-
-    def timeout_seconds(self, timeout_seconds):
-        self.payload["TimeoutSeconds"] = timeout_seconds
-        return self
-
-    def to_json(self, pretty=False):
-        return json.dumps(self.payload, indent=4 if pretty else None)
-
-
-class State(object):
-    def __init__(self, name):
-        self.name = name
-        tree = lambda: defaultdict(tree)
-        self.payload = tree()
-        self.payload["Type"] = "Task"
-
-    def resource(self, resource):
-        self.payload["Resource"] = resource
-        return self
-
-    def next(self, state):
-        self.payload["Next"] = state
-        return self
-
-    def end(self):
-        self.payload["End"] = True
-        return self
-
-    def parameter(self, name, value):
-        self.payload["Parameters"][name] = value
-        return self
-
-    def output_path(self, output_path):
-        self.payload["OutputPath"] = output_path
-        return self
-
-    def result_path(self, result_path):
-        self.payload["ResultPath"] = result_path
-        return self
-
-    def result_selector(self, name, value):
-        self.payload["ResultSelector"][name] = value
-        return self
-
-    def _partition(self):
-        # This is needed to support AWS Gov Cloud and AWS CN regions
-        return SFN_IAM_ROLE.split(":")[1]
-
-    def retry_strategy(self, retry_strategy):
-        self.payload["Retry"] = [retry_strategy]
-        return self
-
-    def batch(self, job):
-        self.resource(
-            "arn:%s:states:::batch:submitJob.sync" % self._partition()
-        ).parameter("JobDefinition", job.payload["jobDefinition"]).parameter(
-            "JobName", job.payload["jobName"]
-        ).parameter(
-            "JobQueue", job.payload["jobQueue"]
-        ).parameter(
-            "Parameters", job.payload["parameters"]
-        ).parameter(
-            "ContainerOverrides", to_pascalcase(job.payload["containerOverrides"])
-        ).parameter(
-            "RetryStrategy", to_pascalcase(job.payload["retryStrategy"])
-        ).parameter(
-            "Timeout", to_pascalcase(job.payload["timeout"])
-        )
-        # tags may not be present in all scenarios
-        if "tags" in job.payload:
-            self.parameter("Tags", job.payload["tags"])
-        # set retry strategy for AWS Batch job submission to account for the
-        # measily 50 jobs / second queue admission limit which people can
-        # run into very quickly.
-        self.retry_strategy(
-            {
-                "ErrorEquals": ["Batch.AWSBatchException"],
-                "BackoffRate": 2,
-                "IntervalSeconds": 2,
-                "MaxDelaySeconds": 60,
-                "MaxAttempts": 10,
-                "JitterStrategy": "FULL",
-            }
-        )
-        return self
-
-    def dynamo_db(self, table_name, primary_key, values):
-        self.resource("arn:%s:states:::dynamodb:getItem" % self._partition()).parameter(
-            "TableName", table_name
-        ).parameter("Key", {"pathspec": {"S.$": primary_key}}).parameter(
-            "ConsistentRead", True
-        ).parameter(
-            "ProjectionExpression", values
-        )
-        return self
-
-
-class Pass(object):
-    def __init__(self, name):
-        self.name = name
-        tree = lambda: defaultdict(tree)
-        self.payload = tree()
-        self.payload["Type"] = "Pass"
-
-    def end(self):
-        self.payload["End"] = True
-        return self
-
-    def parameter(self, name, value):
-        self.payload["Parameters"][name] = value
-        return self
-
-    def output_path(self, output_path):
-        self.payload["OutputPath"] = output_path
-        return self
-
-
-class Parallel(object):
-    def __init__(self, name):
-        self.name = name
-        tree = lambda: defaultdict(tree)
-        self.payload = tree()
-        self.payload["Type"] = "Parallel"
-
-    def branch(self, workflow):
-        if "Branches" not in self.payload:
-            self.payload["Branches"] = []
-        self.payload["Branches"].append(workflow.payload)
-        return self
-
-    def next(self, state):
-        self.payload["Next"] = state
-        return self
-
-    def output_path(self, output_path):
-        self.payload["OutputPath"] = output_path
-        return self
-
-    def result_path(self, result_path):
-        self.payload["ResultPath"] = result_path
-        return self
-
-
-class Map(object):
-    def __init__(self, name):
-        self.name = name
-        tree = lambda: defaultdict(tree)
-        self.payload = tree()
-        self.payload["Type"] = "Map"
-        self.payload["MaxConcurrency"] = 0
-
-    def iterator(self, workflow):
-        self.payload["Iterator"] = workflow.payload
-        return self
-
-    def next(self, state):
-        self.payload["Next"] = state
-        return self
-
-    def items_path(self, items_path):
-        self.payload["ItemsPath"] = items_path
-        return self
-
-    def parameter(self, name, value):
-        self.payload["Parameters"][name] = value
-        return self
-
-    def max_concurrency(self, max_concurrency):
-        self.payload["MaxConcurrency"] = max_concurrency
-        return self
-
-    def output_path(self, output_path):
-        self.payload["OutputPath"] = output_path
-        return self
-
-    def result_path(self, result_path):
-        self.payload["ResultPath"] = result_path
-        return self
-
-    def item_reader(self, item_reader):
-        self.payload["ItemReader"] = item_reader.payload
-        return self
-
-    def result_writer(self, bucket, prefix):
-        if bucket is not None and prefix is not None:
-            self.payload["ResultWriter"] = {
-                "Resource": "arn:aws:states:::s3:putObject",
-                "Parameters": {
-                    "Bucket": bucket,
-                    "Prefix": prefix,
+    validate_tags(tags)
+
+    if deployer_attribute_file:
+        with open(deployer_attribute_file, "w") as f:
+            json.dump(
+                {
+                    "name": obj.state_machine_name,
+                    "flow_name": obj.flow.name,
+                    "metadata": obj.metadata.metadata_str(),
                 },
-            }
-        return self
+                f,
+            )
+
+    obj.echo(
+        "Deploying *%s* to AWS Step Functions..." % obj.state_machine_name, bold=True
+    )
+
+    if SERVICE_VERSION_CHECK:
+        check_metadata_service_version(obj)
+
+    token = resolve_token(
+        obj.state_machine_name,
+        obj.token_prefix,
+        obj,
+        authorize,
+        given_token,
+        generate_new_token,
+        obj.is_project,
+    )
+
+    flow = make_flow(
+        obj,
+        token,
+        obj.state_machine_name,
+        tags,
+        aws_batch_tags,
+        user_namespace,
+        max_workers,
+        workflow_timeout,
+        obj.is_project,
+        use_distributed_map,
+        compress_state_machine,
+    )
+
+    if only_json:
+        obj.echo_always(flow.to_json(), err=False, no_bold=True)
+    else:
+        flow.deploy(log_execution_history)
+        obj.echo(
+            "State Machine *{state_machine}* "
+            "for flow *{name}* pushed to "
+            "AWS Step Functions successfully.\n".format(
+                state_machine=obj.state_machine_name, name=current.flow_name
+            ),
+            bold=True,
+        )
+        if obj._is_state_machine_name_hashed:
+            obj.echo(
+                "Note that the flow was deployed with a truncated name "
+                "due to a length limit on AWS Step Functions. The "
+                "original long name is stored in task metadata.\n"
+            )
+        flow.schedule()
+        obj.echo("What will trigger execution of the workflow:", bold=True)
+        obj.echo(flow.trigger_explanation(), indent=True)
 
 
-class JSONItemReader(object):
-    def __init__(self):
-        tree = lambda: defaultdict(tree)
-        self.payload = tree()
-        self.payload["ReaderConfig"] = {"InputType": "JSON", "MaxItems": 1}
+def check_metadata_service_version(obj):
+    metadata = obj.metadata
+    version = metadata.version()
+    if version == "local":
+        return
+    elif version is not None and version_parse(version) >= version_parse("2.0.2"):
+        # Metaflow metadata service needs to be at least at version 2.0.2
+        return
+    else:
+        obj.echo("")
+        obj.echo(
+            "You are running a version of the metaflow service "
+            "that currently doesn't support AWS Step Functions. "
+        )
+        obj.echo(
+            "For more information on how to upgrade your "
+            "service to a compatible version (>= 2.0.2), visit:"
+        )
+        obj.echo(
+            "    https://docs.outerbounds.com/engineering/operations/migration/",
+            fg="green",
+        )
+        obj.echo(
+            "Once you have upgraded your metadata service, please "
+            "re-execute your command."
+        )
+        raise IncorrectMetadataServiceVersion(
+            "Try again with a more recent " "version of metaflow service " "(>=2.0.2)."
+        )
 
-    def resource(self, resource):
-        self.payload["Resource"] = resource
-        return self
 
-    def parameter(self, name, value):
-        self.payload["Parameters"][name] = value
-        return self
+def resolve_state_machine_name(obj, name):
+    def attach_prefix(name: str):
+        if SFN_STATE_MACHINE_PREFIX is not None and (
+            not name.startswith(SFN_STATE_MACHINE_PREFIX)
+        ):
+            return SFN_STATE_MACHINE_PREFIX + "_" + name
+        return name
 
-    def output_path(self, output_path):
-        self.payload["OutputPath"] = output_path
-        return self
+    project = current.get("project_name")
+    obj._is_state_machine_name_hashed = False
+    if project:
+        if name:
+            raise MetaflowException(
+                "--name is not supported for @projects. " "Use --branch instead."
+            )
+        state_machine_name = attach_prefix(current.project_flow_name)
+        project_branch = to_bytes(".".join((project, current.branch_name)))
+        token_prefix = (
+            "mfprj-%s"
+            % to_unicode(base64.b32encode(sha1(project_branch).digest()))[:16]
+        )
+        is_project = True
+        # AWS Step Functions has a limit of 80 chars for state machine names.
+        # We truncate the state machine name if the computed name is greater
+        # than 60 chars and append a hashed suffix to ensure uniqueness.
+        if len(state_machine_name) > 60:
+            name_hash = to_unicode(
+                base64.b32encode(sha1(to_bytes(state_machine_name)).digest())
+            )[:16].lower()
+            state_machine_name = "%s-%s" % (state_machine_name[:60], name_hash)
+            obj._is_state_machine_name_hashed = True
+    else:
+        if name and VALID_NAME.search(name):
+            raise MetaflowException("Name '%s' contains invalid characters." % name)
+
+        state_machine_name = attach_prefix(name if name else current.flow_name)
+        token_prefix = state_machine_name
+        is_project = False
+
+        if len(state_machine_name) > 80:
+            msg = (
+                "The full name of the workflow:\n*%s*\nis longer than 80 "
+                "characters.\n\n"
+                "To deploy this workflow to AWS Step Functions, please "
+                "assign a shorter name\nusing the option\n"
+                "*step-functions --name <name> create*." % state_machine_name
+            )
+            raise StepFunctionsStateMachineNameTooLong(msg)
+
+    return state_machine_name, token_prefix.lower(), is_project
+
+
+def make_flow(
+    obj,
+    token,
+    name,
+    tags,
+    aws_batch_tags,
+    namespace,
+    max_workers,
+    workflow_timeout,
+    is_project,
+    use_distributed_map,
+    compress_state_machine=False,
+):
+    if obj.flow_datastore.TYPE != "s3":
+        raise MetaflowException("AWS Step Functions requires --datastore=s3.")
+
+    # Attach AWS Batch decorator to the flow
+    decorators._attach_decorators(obj.flow, [BatchDecorator.name])
+    decorators._process_late_attached_decorator(
+        [BatchDecorator.name],
+        obj.flow,
+        obj.graph,
+        obj.environment,
+        obj.flow_datastore,
+        obj.logger,
+    )
+    obj.graph = obj.flow._graph
+
+    obj.package = MetaflowPackage(
+        obj.flow,
+        obj.environment,
+        obj.echo,
+        suffixes=obj.package_suffixes,
+        flow_datastore=obj.flow_datastore if FEAT_ALWAYS_UPLOAD_CODE_PACKAGE else None,
+    )
+    # This blocks until the package is created
+    if FEAT_ALWAYS_UPLOAD_CODE_PACKAGE:
+        package_url = obj.package.package_url()
+        package_sha = obj.package.package_sha()
+    else:
+        package_url, package_sha = obj.flow_datastore.save_data(
+            [obj.package.blob], len_hint=1
+        )[0]
+
+    if aws_batch_tags is not None:
+        batch_tags = {}
+        for item in list(aws_batch_tags):
+            key, value = item.split("=")
+            # These are fresh AWS tags provided by the user through the CLI,
+            # so we must validate them.
+            validate_aws_tag(key, value)
+            batch_tags[key] = value
+
+    return StepFunctions(
+        name,
+        obj.graph,
+        obj.flow,
+        obj.package.package_metadata,
+        package_sha,
+        package_url,
+        token,
+        obj.metadata,
+        obj.flow_datastore,
+        obj.environment,
+        obj.event_logger,
+        obj.monitor,
+        tags=tags,
+        aws_batch_tags=batch_tags,
+        namespace=namespace,
+        max_workers=max_workers,
+        username=get_username(),
+        workflow_timeout=workflow_timeout,
+        is_project=is_project,
+        use_distributed_map=use_distributed_map,
+        compress_state_machine=compress_state_machine,
+    )
+
+
+def resolve_token(
+    name, token_prefix, obj, authorize, given_token, generate_new_token, is_project
+):
+    # 1) retrieve the previous deployment, if one exists
+    workflow = StepFunctions.get_existing_deployment(name)
+    if workflow is None:
+        obj.echo(
+            "It seems this is the first time you are deploying *%s* to "
+            "AWS Step Functions." % name
+        )
+        prev_token = None
+    else:
+        prev_user, prev_token = workflow
+
+    # 2) authorize this deployment
+    if prev_token is not None:
+        if authorize is None:
+            authorize = load_token(token_prefix)
+        elif authorize.startswith("production:"):
+            authorize = authorize[11:]
+
+        # we allow the user who deployed the previous version to re-deploy,
+        # even if they don't have the token
+        if prev_user != get_username() and authorize != prev_token:
+            obj.echo(
+                "There is an existing version of *%s* on AWS Step "
+                "Functions which was deployed by the user "
+                "*%s*." % (name, prev_user)
+            )
+            obj.echo(
+                "To deploy a new version of this flow, you need to use "
+                "the same production token that they used. "
+            )
+            obj.echo(
+                "Please reach out to them to get the token. Once you "
+                "have it, call this command:"
+            )
+            obj.echo("    step-functions create --authorize MY_TOKEN", fg="green")
+            obj.echo(
+                'See "Organizing Results" at docs.metaflow.org for more '
+                "information about production tokens."
+            )
+            raise IncorrectProductionToken(
+                "Try again with the correct " "production token."
+            )
+
+    # 3) do we need a new token or should we use the existing token?
+    if given_token:
+        if is_project:
+            # we rely on a known prefix for @project tokens, so we can't
+            # allow the user to specify a custom token with an arbitrary prefix
+            raise MetaflowException(
+                "--new-token is not supported for "
+                "@projects. Use --generate-new-token to "
+                "create a new token."
+            )
+        if given_token.startswith("production:"):
+            given_token = given_token[11:]
+        token = given_token
+        obj.echo("")
+        obj.echo("Using the given token, *%s*." % token)
+    elif prev_token is None or generate_new_token:
+        token = new_token(token_prefix, prev_token)
+        if token is None:
+            if prev_token is None:
+                raise MetaflowInternalError(
+                    "We could not generate a new " "token. This is unexpected. "
+                )
+            else:
+                raise MetaflowException(
+                    "--generate-new-token option is not "
+                    "supported after using --new-token. "
+                    "Use --new-token to make a new "
+                    "namespace."
+                )
+        obj.echo("")
+        obj.echo("A new production token generated.")
+    else:
+        token = prev_token
+
+    obj.echo("")
+    obj.echo("The namespace of this production flow is")
+    obj.echo("    production:%s" % token, fg="green")
+    obj.echo(
+        "To analyze results of this production flow " "add this line in your notebooks:"
+    )
+    obj.echo('    namespace("production:%s")' % token, fg="green")
+    obj.echo(
+        "If you want to authorize other people to deploy new versions "
+        "of this flow to AWS Step Functions, they need to call"
+    )
+    obj.echo("    step-functions create --authorize %s" % token, fg="green")
+    obj.echo("when deploying this flow to AWS Step Functions for the first " "time.")
+    obj.echo(
+        'See "Organizing Results" at https://docs.metaflow.org/ for more '
+        "information about production tokens."
+    )
+    obj.echo("")
+    store_token(token_prefix, token)
+    return token
+
+
+@parameters.add_custom_parameters(deploy_mode=False)
+@step_functions.command(help="Trigger the workflow on AWS Step Functions.")
+@click.option(
+    "--run-id-file",
+    default=None,
+    show_default=True,
+    type=str,
+    help="Write the ID of this run to the file specified.",
+)
+@click.option(
+    "--deployer-attribute-file",
+    default=None,
+    show_default=True,
+    type=str,
+    help="Write the metadata and pathspec of this run to the file specified.\nUsed internally for Metaflow's Deployer API.",
+    hidden=True,
+)
+@click.pass_obj
+def trigger(obj, run_id_file=None, deployer_attribute_file=None, **kwargs):
+    def _convert_value(param):
+        # Swap `-` with `_` in parameter name to match click's behavior
+        val = kwargs.get(param.name.replace("-", "_").lower())
+        if param.kwargs.get("type") == JSONType:
+            val = json.dumps(val)
+        elif isinstance(val, parameters.DelayedEvaluationParameter):
+            val = val(return_str=True)
+        return val
+
+    params = {
+        param.name: _convert_value(param)
+        for _, param in obj.flow._get_parameters()
+        if kwargs.get(param.name.replace("-", "_").lower()) is not None
+    }
+
+    response = StepFunctions.trigger(obj.state_machine_name, params)
+
+    id = response["executionArn"].split(":")[-1]
+    run_id = "sfn-" + id
+
+    if run_id_file:
+        with open(run_id_file, "w") as f:
+            f.write(str(run_id))
+
+    if deployer_attribute_file:
+        with open(deployer_attribute_file, "w") as f:
+            json.dump(
+                {
+                    "name": obj.state_machine_name,
+                    "metadata": obj.metadata.metadata_str(),
+                    "pathspec": "/".join((obj.flow.name, run_id)),
+                },
+                f,
+            )
+
+    obj.echo(
+        "Workflow *{name}* triggered on AWS Step Functions "
+        "(run-id *{run_id}*).".format(name=obj.state_machine_name, run_id=run_id),
+        bold=True,
+    )
+
+    run_url = (
+        "%s/%s/%s" % (UI_URL.rstrip("/"), obj.flow.name, run_id) if UI_URL else None
+    )
+
+    if run_url:
+        obj.echo(
+            "See the run in the UI at %s" % run_url,
+            bold=True,
+        )
+
+
+@step_functions.command(help="List all runs of the workflow on AWS Step Functions.")
+@click.option(
+    "--running",
+    default=False,
+    is_flag=True,
+    help="List all runs of the workflow in RUNNING state on " "AWS Step Functions.",
+)
+@click.option(
+    "--succeeded",
+    default=False,
+    is_flag=True,
+    help="List all runs of the workflow in SUCCEEDED state on " "AWS Step Functions.",
+)
+@click.option(
+    "--failed",
+    default=False,
+    is_flag=True,
+    help="List all runs of the workflow in FAILED state on " "AWS Step Functions.",
+)
+@click.option(
+    "--timed-out",
+    default=False,
+    is_flag=True,
+    help="List all runs of the workflow in TIMED_OUT state on " "AWS Step Functions.",
+)
+@click.option(
+    "--aborted",
+    default=False,
+    is_flag=True,
+    help="List all runs of the workflow in ABORTED state on " "AWS Step Functions.",
+)
+@click.pass_obj
+def list_runs(
+    obj, running=False, succeeded=False, failed=False, timed_out=False, aborted=False
+):
+    states = []
+    if running:
+        states.append("RUNNING")
+    if succeeded:
+        states.append("SUCCEEDED")
+    if failed:
+        states.append("FAILED")
+    if timed_out:
+        states.append("TIMED_OUT")
+    if aborted:
+        states.append("ABORTED")
+    executions = StepFunctions.list(obj.state_machine_name, states)
+    found = False
+    for execution in executions:
+        found = True
+        if execution.get("stopDate"):
+            obj.echo(
+                "*sfn-{id}* "
+                "startedAt:'{startDate}' "
+                "stoppedAt:'{stopDate}' "
+                "*{status}*".format(
+                    id=execution["name"],
+                    status=execution["status"],
+                    startDate=execution["startDate"].replace(microsecond=0),
+                    stopDate=execution["stopDate"].replace(microsecond=0),
+                )
+            )
+        else:
+            obj.echo(
+                "*sfn-{id}* "
+                "startedAt:'{startDate}' "
+                "*{status}*".format(
+                    id=execution["name"],
+                    status=execution["status"],
+                    startDate=execution["startDate"].replace(microsecond=0),
+                )
+            )
+    if not found:
+        if len(states) > 0:
+            status = ""
+            for idx, state in enumerate(states):
+                if idx == 0:
+                    pass
+                elif idx == len(states) - 1:
+                    status += " and "
+                else:
+                    status += ", "
+                status += "*%s*" % state
+            obj.echo(
+                "No %s executions for *%s* found on AWS Step Functions."
+                % (status, obj.state_machine_name)
+            )
+        else:
+            obj.echo(
+                "No executions for *%s* found on AWS Step Functions."
+                % (obj.state_machine_name)
+            )
+
+
+@step_functions.command(help="Delete a workflow")
+@click.option(
+    "--authorize",
+    default=None,
+    type=str,
+    help="Authorize the deletion with a production token",
+)
+@click.pass_obj
+def delete(obj, authorize=None):
+    def _token_instructions(flow_name, prev_user):
+        obj.echo(
+            "There is an existing version of *%s* on AWS Step "
+            "Functions which was deployed by the user "
+            "*%s*." % (flow_name, prev_user)
+        )
+        obj.echo(
+            "To delete this flow, you need to use the same production token that they used."
+        )
+        obj.echo(
+            "Please reach out to them to get the token. Once you "
+            "have it, call this command:"
+        )
+        obj.echo("    step-functions delete --authorize MY_TOKEN", fg="green")
+        obj.echo(
+            'See "Organizing Results" at docs.metaflow.org for more '
+            "information about production tokens."
+        )
+
+    validate_token(
+        obj.state_machine_name, obj.token_prefix, authorize, _token_instructions
+    )
+
+    obj.echo(
+        "Deleting AWS Step Functions state machine *{name}*...".format(
+            name=obj.state_machine_name
+        ),
+        bold=True,
+    )
+    schedule_deleted, sfn_deleted = StepFunctions.delete(obj.state_machine_name)
+
+    if schedule_deleted:
+        obj.echo(
+            "Deleting Amazon EventBridge schedule/rule *{name}* as well...".format(
+                name=obj.state_machine_name
+            ),
+            bold=True,
+        )
+    if sfn_deleted:
+        obj.echo(
+            "Deleting the AWS Step Functions state machine may take a while. "
+            "Deploying the flow again to AWS Step Functions while the delete is in-flight will fail."
+        )
+        obj.echo(
+            "In-flight executions will not be affected. "
+            "If necessary, terminate them manually."
+        )
+
+
+@step_functions.command(help="Terminate flow execution on Step Functions.")
+@click.option(
+    "--authorize",
+    default=None,
+    type=str,
+    help="Authorize the termination with a production token",
+)
+@click.argument("run-id", required=True, type=str)
+@click.pass_obj
+def terminate(obj, run_id, authorize=None):
+    def _token_instructions(flow_name, prev_user):
+        obj.echo(
+            "There is an existing version of *%s* on AWS Step Functions which was "
+            "deployed by the user *%s*." % (flow_name, prev_user)
+        )
+        obj.echo(
+            "To terminate this flow, you need to use the same production token that they used."
+        )
+        obj.echo(
+            "Please reach out to them to get the token. Once you have it, call "
+            "this command:"
+        )
+        obj.echo("    step-functions terminate --authorize MY_TOKEN RUN_ID", fg="green")
+        obj.echo(
+            'See "Organizing Results" at docs.metaflow.org for more information '
+            "about production tokens."
+        )
+
+    validate_run_id(
+        obj.state_machine_name, obj.token_prefix, authorize, run_id, _token_instructions
+    )
+
+    # Trim prefix from run_id
+    name = run_id[4:]
+    obj.echo(
+        "Terminating run *{run_id}* for {flow_name} ...".format(
+            run_id=run_id, flow_name=obj.flow.name
+        ),
+        bold=True,
+    )
+
+    terminated = StepFunctions.terminate(obj.state_machine_name, name)
+    if terminated:
+        obj.echo("\nRun terminated at %s." % terminated.get("stopDate"))
+
+
+def validate_run_id(
+    state_machine_name, token_prefix, authorize, run_id, instructions_fn=None
+):
+    if not run_id.startswith("sfn-"):
+        raise RunIdMismatch(
+            "Run IDs for flows executed through AWS Step Functions begin with 'sfn-'"
+        )
+
+    name = run_id[4:]
+    execution = StepFunctions.get_execution(state_machine_name, name)
+    if execution is None:
+        raise MetaflowException(
+            "Could not find the execution *%s* (in RUNNING state) for the state machine *%s* on AWS Step Functions"
+            % (name, state_machine_name)
+        )
+
+    _, owner, token, _ = execution
+
+    if authorize is None:
+        authorize = load_token(token_prefix)
+    elif authorize.startswith("production:"):
+        authorize = authorize[11:]
+
+    if owner != get_username() and authorize != token:
+        if instructions_fn:
+            instructions_fn(flow_name=name, prev_user=owner)
+        raise IncorrectProductionToken("Try again with the correct production token.")
+
+    return True
+
+
+def validate_token(name, token_prefix, authorize, instruction_fn=None):
+    """
+    Validate that the production token matches that of the deployed flow.
+
+    In case both the user and token do not match, raises an error.
+    Optionally outputs instructions on token usage via the provided instruction_fn(flow_name, prev_user)
+    """
+    # TODO: Unify this with the existing resolve_token implementation.
+
+    # 1) retrieve the previous deployment, if one exists
+    workflow = StepFunctions.get_existing_deployment(name)
+    if workflow is None:
+        prev_token = None
+    else:
+        prev_user, prev_token = workflow
+
+    # 2) authorize this deployment
+    if prev_token is not None:
+        if authorize is None:
+            authorize = load_token(token_prefix)
+        elif authorize.startswith("production:"):
+            authorize = authorize[11:]
+
+        # we allow the user who deployed the previous version to re-deploy,
+        # even if they don't have the token
+        # NOTE: The username is visible in multiple sources, and can be set by the user.
+        # Should we consider being stricter here?
+        if prev_user != get_username() and authorize != prev_token:
+            if instruction_fn:
+                instruction_fn(flow_name=name, prev_user=prev_user)
+            raise IncorrectProductionToken(
+                "Try again with the correct production token."
+            )
+
+    # 3) all validations passed, store the previous token for future use
+    token = prev_token
+
+    store_token(token_prefix, token)
+    return True
