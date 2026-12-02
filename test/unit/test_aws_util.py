@@ -449,9 +449,7 @@ def test_sfn_retry_preserves_scheduler_marker_until_cleanup_succeeds(
         "SFN_EXECUTION_LOG_GROUP_ARN",
         "arn:aws:logs:us-east-1:1:log-group:test",
     )
-    monkeypatch.setattr(
-        sfn_mod, "EVENTS_SFN_ACCESS_IAM_ROLE", "arn:aws:iam::1:role/eb"
-    )
+    monkeypatch.setattr(sfn_mod, "EVENTS_SFN_ACCESS_IAM_ROLE", "arn:aws:iam::1:role/eb")
 
     stored = {
         "stateMachineArn": "arn:aws:states:us-east-1:1:stateMachine:MyFlow",
@@ -502,9 +500,7 @@ def test_sfn_retry_preserves_scheduler_marker_until_cleanup_succeeds(
     # 2. Removing @schedule entirely also keeps marker across failed retries
     sfn_reset = _make_sfn(None, None)
     sfn_reset.deploy(log_execution_history=False)
-    with pytest.raises(
-        StepFunctionsSchedulingException, match="AccessDeniedException"
-    ):
+    with pytest.raises(StepFunctionsSchedulingException, match="AccessDeniedException"):
         sfn_reset.schedule()
     assert _get_schedule_timezone_marker(stored) == "America/New_York"
 
