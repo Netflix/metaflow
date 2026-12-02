@@ -2,7 +2,7 @@ import json
 import types
 
 import pytest
-from botocore.exceptions import ClientError
+from botocore.exceptions import ClientError, UnknownServiceError
 
 from metaflow.exception import MetaflowException
 from metaflow.plugins.aws.aws_utils import validate_aws_tag
@@ -84,12 +84,16 @@ def eb_clients(mocker):
         ResourceNotFoundException=_ResourceNotFound,
         ConflictException=_Conflict,
     )
-    scheduler.delete_schedule.return_value = {"ResponseMetadata": {"HTTPStatusCode": 200}}
+    scheduler.delete_schedule.return_value = {
+        "ResponseMetadata": {"HTTPStatusCode": 200}
+    }
 
     def _get_client(service, **kwargs):
         return {"events": events, "scheduler": scheduler}[service]
 
-    mocker.patch("metaflow.plugins.aws.aws_client.get_aws_client", side_effect=_get_client)
+    mocker.patch(
+        "metaflow.plugins.aws.aws_client.get_aws_client", side_effect=_get_client
+    )
     return events, scheduler
 
 
@@ -179,14 +183,18 @@ def test_sfn_schedule_passes_timezone_to_event_bridge_client(
     assert sfn.event_bridge_rule == "MyFlow"
 
 
-def test_sfn_schedule_wraps_client_errors(make_sfn_with_schedule, eb_clients, monkeypatch):
+def test_sfn_schedule_wraps_client_errors(
+    make_sfn_with_schedule, eb_clients, monkeypatch
+):
     import metaflow.plugins.aws.step_functions.step_functions as sfn_mod
 
     _, scheduler = eb_clients
     scheduler.create_schedule.side_effect = _validation_error("CreateSchedule")
     monkeypatch.setattr(sfn_mod, "EVENTS_SFN_ACCESS_IAM_ROLE", "arn:aws:iam::1:role/eb")
 
-    sfn = make_sfn_with_schedule(schedule_value="0 0 * * ? *", timezone_value="Bad/Zone")
+    sfn = make_sfn_with_schedule(
+        schedule_value="0 0 * * ? *", timezone_value="Bad/Zone"
+    )
     sfn._cron = "0 0 * * ? *"
     sfn._timezone = "Bad/Zone"
     sfn._state_machine_arn = "arn:aws:states:us-east-1:1:stateMachine:MyFlow"
@@ -263,8 +271,9 @@ def test_event_bridge_timezone_schedule_updates_on_conflict(eb_clients):
 
     scheduler.create_schedule.assert_called_once()
     scheduler.update_schedule.assert_called_once()
-    assert scheduler.update_schedule.call_args[1]["ScheduleExpressionTimezone"] == "Asia/Kolkata"
-    assert scheduler.update_schedule.call_args[1]["ScheduleExpression"] == "cron(0 6 * * ? *)"
+    update_kwargs = scheduler.update_schedule.call_args[1]
+    assert update_kwargs["ScheduleExpressionTimezone"] == "Asia/Kolkata"
+    assert update_kwargs["ScheduleExpression"] == "cron(0 6 * * ? *)"
 
 
 def test_event_bridge_disable_clears_both_backends(eb_clients):
@@ -278,26 +287,129 @@ def test_event_bridge_disable_clears_both_backends(eb_clients):
 
 def test_event_bridge_delete_handles_both_backends_and_legacy_iam(eb_clients):
     events, scheduler = eb_clients
+    ok = {"ResponseMetadata": {"HTTPStatusCode": 200}}
 
     # Only scheduler exists (rule raises ResourceNotFoundException)
     events.remove_targets.side_effect = _ResourceNotFound()
-    assert EventBridgeClient("MyFlow").delete() == {"ResponseMetadata": {"HTTPStatusCode": 200}}
+    assert EventBridgeClient("MyFlow").delete() == ok
     scheduler.delete_schedule.assert_called_once_with(Name="MyFlow")
 
     # Neither exists
     scheduler.delete_schedule.side_effect = _ResourceNotFound()
     assert EventBridgeClient("MyFlow").delete() is None
 
-    # Legacy events-only IAM policy denies scheduler:DeleteSchedule -> still succeeds
+    # DeleteSchedule denied, but get_schedule confirms absent -> tolerated
     events.remove_targets.side_effect = None
     events.remove_targets.return_value = {"FailedEntryCount": 0}
     scheduler.delete_schedule.side_effect = _access_denied("DeleteSchedule")
-    assert EventBridgeClient("MyFlow").delete() == {"ResponseMetadata": {"HTTPStatusCode": 200}}
+    scheduler.get_schedule.side_effect = _ResourceNotFound()
+    assert EventBridgeClient("MyFlow").delete() == ok
+
+    # Active schedule exists when DeleteSchedule is denied -> must raise
+    scheduler.get_schedule.side_effect = None
+    scheduler.get_schedule.return_value = {"Name": "MyFlow", "State": "ENABLED"}
+    with pytest.raises(ClientError, match="AccessDeniedException"):
+        EventBridgeClient("MyFlow").delete()
+
+    # Neither get_schedule nor delete_schedule permitted -> must raise
+    scheduler.get_schedule.side_effect = _access_denied("GetSchedule")
+    with pytest.raises(ClientError, match="AccessDeniedException"):
+        EventBridgeClient("MyFlow").delete()
 
     # Non-missing/non-access-denied errors must propagate
     events.remove_targets.side_effect = _validation_error("RemoveTargets")
     with pytest.raises(ClientError, match="ValidationException"):
         EventBridgeClient("MyFlow").delete()
+
+
+def test_event_bridge_switch_raises_if_cleanup_unconfirmed(eb_clients):
+    events, scheduler = eb_clients
+
+    # Switching back to UTC fails if active scheduler cannot be deleted
+    scheduler.delete_schedule.side_effect = _access_denied("DeleteSchedule")
+    scheduler.get_schedule.return_value = {"Name": "MyFlow", "State": "ENABLED"}
+    with pytest.raises(ClientError, match="AccessDeniedException"):
+        (
+            EventBridgeClient("MyFlow")
+            .cron("0 0 * * ? *")
+            .timezone(None)
+            .role_arn("arn:aws:iam::1:role/eb")
+            .state_machine_arn("arn:aws:states:us-east-1:1:stateMachine:MyFlow")
+            .schedule()
+        )
+
+    # Disabling (@schedule removed) fails if active scheduler cannot be deleted
+    with pytest.raises(ClientError, match="AccessDeniedException"):
+        EventBridgeClient("MyFlow").cron(None).schedule()
+
+    # Reverse switch (Rule -> Scheduler) fails if old rule exists on denied delete
+    events.remove_targets.side_effect = _access_denied("RemoveTargets")
+    events.describe_rule.return_value = {"Name": "MyFlow", "State": "ENABLED"}
+    with pytest.raises(ClientError, match="AccessDeniedException"):
+        (
+            EventBridgeClient("MyFlow")
+            .cron("0 0 * * ? *")
+            .timezone("America/New_York")
+            .role_arn("arn:aws:iam::1:role/eb")
+            .state_machine_arn("arn:aws:states:us-east-1:1:stateMachine:MyFlow")
+            .schedule()
+        )
+
+    # Reverse switch succeeds if describe_rule confirms no old rule exists
+    events.describe_rule.side_effect = _ResourceNotFound()
+    assert (
+        EventBridgeClient("MyFlow")
+        .cron("0 0 * * ? *")
+        .timezone("America/New_York")
+        .role_arn("arn:aws:iam::1:role/eb")
+        .state_machine_arn("arn:aws:states:us-east-1:1:stateMachine:MyFlow")
+        .schedule()
+    ) == "MyFlow"
+
+
+def test_event_bridge_older_boto3_without_scheduler_service(mocker):
+    events = mocker.MagicMock()
+    events.exceptions = types.SimpleNamespace(
+        ResourceNotFoundException=_ResourceNotFound
+    )
+    events.remove_targets.return_value = {"FailedEntryCount": 0}
+    events.delete_rule.return_value = {"ResponseMetadata": {"HTTPStatusCode": 200}}
+
+    def _get_client(service, **kwargs):
+        if service == "events":
+            return events
+        raise UnknownServiceError(
+            service_name=service, known_service_names=["events", "stepfunctions"]
+        )
+
+    mocker.patch(
+        "metaflow.plugins.aws.aws_client.get_aws_client", side_effect=_get_client
+    )
+
+    # Legacy UTC schedule, disable, and delete work without Scheduler support
+    assert (
+        EventBridgeClient("MyFlow")
+        .cron("0 0 * * ? *")
+        .timezone(None)
+        .role_arn("arn:aws:iam::1:role/eb")
+        .state_machine_arn("arn:aws:states:us-east-1:1:stateMachine:MyFlow")
+        .schedule()
+    ) == "MyFlow"
+    EventBridgeClient("MyFlow").cron(None).schedule()
+    assert EventBridgeClient("MyFlow").delete() == {
+        "ResponseMetadata": {"HTTPStatusCode": 200}
+    }
+
+    # Explicit timezone scheduling fails clearly on older boto3
+    with pytest.raises(RuntimeError, match="Upgrade boto3"):
+        (
+            EventBridgeClient("MyFlow")
+            .cron("0 0 * * ? *")
+            .timezone("America/New_York")
+            .role_arn("arn:aws:iam::1:role/eb")
+            .state_machine_arn("arn:aws:states:us-east-1:1:stateMachine:MyFlow")
+            .schedule()
+        )
 
 
 def test_event_bridge_long_name_respects_64_char_limit(eb_clients):

@@ -13,15 +13,36 @@ def _is_access_denied(exc):
     )
 
 
-def _ignore_missing(fn, not_found_exc, ignore_access_denied=False):
-    """Run an AWS cleanup call, returning None when the resource does not exist."""
+def _is_unknown_service(exc):
     try:
-        return fn()
+        from botocore.exceptions import UnknownServiceError
+
+        if isinstance(exc, UnknownServiceError):
+            return True
+    except ImportError:
+        pass
+    return type(exc).__name__ == "UnknownServiceError"
+
+
+def _cleanup(delete_fn, exists_fn, not_found_exc):
+    """Run an AWS delete/disable call, ignoring missing resources.
+
+    AccessDenied errors are tolerated only when ``exists_fn`` confirms with
+    ``not_found_exc`` that no active resource exists; otherwise the failure is
+    raised so stale schedules are never silently left running.
+    """
+    try:
+        return delete_fn()
     except not_found_exc:
         return None
     except Exception as e:
-        if ignore_access_denied and _is_access_denied(e):
-            return None
+        if _is_access_denied(e):
+            try:
+                exists_fn()
+            except not_found_exc:
+                return None
+            except Exception:
+                pass
         raise
 
 
@@ -37,12 +58,21 @@ class EventBridgeClient(object):
         self._role_arn = None
         self._state_machine_arn = None
 
-    @property
-    def _scheduler(self):
+    def _get_scheduler(self, optional=False):
         if self._scheduler_client is None:
             from ..aws_client import get_aws_client
 
-            self._scheduler_client = get_aws_client("scheduler")
+            try:
+                self._scheduler_client = get_aws_client("scheduler")
+            except Exception as e:
+                if _is_unknown_service(e):
+                    if optional:
+                        return None
+                    raise RuntimeError(
+                        "AWS EventBridge Scheduler is not supported by the installed "
+                        "boto3/botocore version. Upgrade boto3 to use @schedule(timezone=...)."
+                    ) from e
+                raise
         return self._scheduler_client
 
     def cron(self, cron):
@@ -68,19 +98,20 @@ class EventBridgeClient(object):
         elif self._timezone:
             self._set_scheduler()
             # Avoid duplicate triggers if the flow previously used a UTC rule.
-            self._delete_rule(ignore_access_denied=True)
+            self._delete_rule()
         else:
             self._set()
             # Avoid duplicate triggers if the flow previously used a timezone schedule.
-            self._delete_scheduler(ignore_access_denied=True)
+            self._delete_scheduler()
         return self.name
 
     def _disable(self):
-        _ignore_missing(
+        _cleanup(
             lambda: self._client.disable_rule(Name=self.name),
+            lambda: self._client.describe_rule(Name=self.name),
             self._client.exceptions.ResourceNotFoundException,
         )
-        self._delete_scheduler(ignore_access_denied=True)
+        self._delete_scheduler()
 
     def _set(self):
         # Generate a new rule or update existing rule.
@@ -105,6 +136,7 @@ class EventBridgeClient(object):
         )
 
     def _set_scheduler(self):
+        scheduler = self._get_scheduler(optional=False)
         params = {
             "Name": self.name,
             "ScheduleExpression": "cron(%s)" % self._cron,
@@ -120,11 +152,11 @@ class EventBridgeClient(object):
             },
         }
         try:
-            self._scheduler.create_schedule(**params)
-        except self._scheduler.exceptions.ConflictException:
-            self._scheduler.update_schedule(**params)
+            scheduler.create_schedule(**params)
+        except scheduler.exceptions.ConflictException:
+            scheduler.update_schedule(**params)
 
-    def _delete_rule(self, ignore_access_denied=False):
+    def _delete_rule(self):
         def _remove():
             response = self._client.remove_targets(
                 Rule=self.name,
@@ -134,22 +166,25 @@ class EventBridgeClient(object):
                 raise RuntimeError("Failed to remove targets from rule %s" % self.name)
             return self._client.delete_rule(Name=self.name)
 
-        return _ignore_missing(
+        return _cleanup(
             _remove,
+            lambda: self._client.describe_rule(Name=self.name),
             self._client.exceptions.ResourceNotFoundException,
-            ignore_access_denied=ignore_access_denied,
         )
 
-    def _delete_scheduler(self, ignore_access_denied=False):
-        return _ignore_missing(
-            lambda: self._scheduler.delete_schedule(Name=self.name),
-            self._scheduler.exceptions.ResourceNotFoundException,
-            ignore_access_denied=ignore_access_denied,
+    def _delete_scheduler(self):
+        scheduler = self._get_scheduler(optional=True)
+        if scheduler is None:
+            return None
+        return _cleanup(
+            lambda: scheduler.delete_schedule(Name=self.name),
+            lambda: scheduler.get_schedule(Name=self.name),
+            scheduler.exceptions.ResourceNotFoundException,
         )
 
     def delete(self):
         rule_deleted = self._delete_rule()
-        scheduler_deleted = self._delete_scheduler(ignore_access_denied=True)
+        scheduler_deleted = self._delete_scheduler()
         return rule_deleted or scheduler_deleted
 
 
