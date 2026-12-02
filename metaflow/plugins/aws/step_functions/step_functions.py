@@ -34,6 +34,22 @@ class StepFunctionsSchedulingException(MetaflowException):
     headline = "AWS Step Functions scheduling error"
 
 
+def _uses_scheduler_in_deployment(workflow):
+    """Return True if a Step Functions definition used EventBridge Scheduler."""
+    if not isinstance(workflow, dict):
+        return False
+    definition = workflow.get("definition")
+    if not isinstance(definition, str):
+        return False
+    try:
+        parsed = json.loads(definition)
+        start_name = parsed.get("StartAt", "start")
+        params = parsed["States"][start_name]["Parameters"]["Parameters"]
+        return "metaflow.schedule_timezone" in params
+    except (ValueError, TypeError, KeyError):
+        return False
+
+
 class StepFunctions(object):
     def __init__(
         self,
@@ -89,6 +105,7 @@ class StepFunctions(object):
         self._workflow = self._compile()
         self._cron = self._cron()
         self._timezone = self._timezone()
+        self._had_scheduler = False
         self._state_machine_arn = None
 
     def to_json(self):
@@ -137,6 +154,10 @@ class StepFunctions(object):
                     "METAFLOW_SFN_EXECUTION_LOG_GROUP_ARN "
                     "environment variable."
                 )
+        if not self._cron or not self._timezone:
+            self._had_scheduler = _uses_scheduler_in_deployment(
+                self._client.get(self.name)
+            )
         try:
             self._state_machine_arn = self._client.push(
                 name=self.name,
@@ -168,6 +189,7 @@ class StepFunctions(object):
                 EventBridgeClient(self.name)
                 .cron(self._cron)
                 .timezone(self._timezone)
+                .require_scheduler_cleanup(getattr(self, "_had_scheduler", False))
                 .role_arn(EVENTS_SFN_ACCESS_IAM_ROLE)
                 .state_machine_arn(self._state_machine_arn)
                 .schedule()
@@ -177,10 +199,16 @@ class StepFunctions(object):
 
     @classmethod
     def delete(cls, name):
-        # Always attempt to delete the event bridge rule.
-        schedule_deleted = EventBridgeClient(name).delete()
+        client = StepFunctionsClient()
+        had_scheduler = _uses_scheduler_in_deployment(client.get(name))
+        # Always attempt to delete the event bridge schedule/rule.
+        schedule_deleted = (
+            EventBridgeClient(name)
+            .require_scheduler_cleanup(had_scheduler)
+            .delete()
+        )
 
-        sfn_deleted = StepFunctionsClient().delete(name)
+        sfn_deleted = client.delete(name)
 
         if sfn_deleted is None:
             raise StepFunctionsException(
@@ -627,6 +655,8 @@ class StepFunctions(object):
         # check.
         if node.name == self.graph.start_step:
             attrs["metaflow.production_token"] = self.production_token
+            if self._cron() and self._timezone():
+                attrs["metaflow.schedule_timezone"] = self._timezone()
 
         # Add env vars from the optional @environment decorator.
         env_deco = [deco for deco in node.decorators if deco.name == "environment"]

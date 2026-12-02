@@ -24,12 +24,15 @@ def _is_unknown_service(exc):
     return type(exc).__name__ == "UnknownServiceError"
 
 
-def _cleanup(delete_fn, exists_fn, not_found_exc):
+def _cleanup(
+    delete_fn, exists_fn, not_found_exc, ignore_unconfirmed_access_denied=False
+):
     """Run an AWS delete/disable call, ignoring missing resources.
 
-    AccessDenied errors are tolerated only when ``exists_fn`` confirms with
-    ``not_found_exc`` that no active resource exists; otherwise the failure is
-    raised so stale schedules are never silently left running.
+    AccessDenied errors are tolerated when ``exists_fn`` confirms with
+    ``not_found_exc`` that no active resource exists, or when
+    ``ignore_unconfirmed_access_denied`` is True (for legacy flows that never
+    used Scheduler) and ``exists_fn`` is also denied.
     """
     try:
         return delete_fn()
@@ -41,8 +44,9 @@ def _cleanup(delete_fn, exists_fn, not_found_exc):
                 exists_fn()
             except not_found_exc:
                 return None
-            except Exception:
-                pass
+            except Exception as check_exc:
+                if ignore_unconfirmed_access_denied and _is_access_denied(check_exc):
+                    return None
         raise
 
 
@@ -57,6 +61,7 @@ class EventBridgeClient(object):
         self._timezone = None
         self._role_arn = None
         self._state_machine_arn = None
+        self._require_scheduler_cleanup = False
 
     def _get_scheduler(self, optional=False):
         if self._scheduler_client is None:
@@ -89,6 +94,10 @@ class EventBridgeClient(object):
 
     def state_machine_arn(self, state_machine_arn):
         self._state_machine_arn = state_machine_arn
+        return self
+
+    def require_scheduler_cleanup(self, required=True):
+        self._require_scheduler_cleanup = bool(required)
         return self
 
     def schedule(self):
@@ -180,6 +189,7 @@ class EventBridgeClient(object):
             lambda: scheduler.delete_schedule(Name=self.name),
             lambda: scheduler.get_schedule(Name=self.name),
             scheduler.exceptions.ResourceNotFoundException,
+            ignore_unconfirmed_access_denied=not self._require_scheduler_cleanup,
         )
 
     def delete(self):

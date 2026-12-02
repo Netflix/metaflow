@@ -11,6 +11,7 @@ from metaflow.plugins.aws.step_functions.step_functions import (
     StepFunctions,
     StepFunctionsException,
     StepFunctionsSchedulingException,
+    _uses_scheduler_in_deployment,
 )
 
 
@@ -163,7 +164,13 @@ def test_sfn_schedule_passes_timezone_to_event_bridge_client(
 
     monkeypatch.setattr(sfn_mod, "EVENTS_SFN_ACCESS_IAM_ROLE", "arn:aws:iam::1:role/eb")
     mock_eb = mocker.MagicMock()
-    for method in ("cron", "timezone", "role_arn", "state_machine_arn"):
+    for method in (
+        "cron",
+        "timezone",
+        "require_scheduler_cleanup",
+        "role_arn",
+        "state_machine_arn",
+    ):
         getattr(mock_eb, method).return_value = mock_eb
     mock_eb.schedule.return_value = "MyFlow"
     mocker.patch.object(sfn_mod, "EventBridgeClient", return_value=mock_eb)
@@ -173,12 +180,14 @@ def test_sfn_schedule_passes_timezone_to_event_bridge_client(
     )
     sfn._cron = "0 0 * * ? *"
     sfn._timezone = "America/New_York"
+    sfn._had_scheduler = False
     sfn._state_machine_arn = "arn:aws:states:us-east-1:1:stateMachine:MyFlow"
 
     sfn.schedule()
 
     mock_eb.cron.assert_called_once_with("0 0 * * ? *")
     mock_eb.timezone.assert_called_once_with("America/New_York")
+    mock_eb.require_scheduler_cleanup.assert_called_once_with(False)
     mock_eb.schedule.assert_called_once_with()
     assert sfn.event_bridge_rule == "MyFlow"
 
@@ -311,15 +320,101 @@ def test_event_bridge_delete_handles_both_backends_and_legacy_iam(eb_clients):
     with pytest.raises(ClientError, match="AccessDeniedException"):
         EventBridgeClient("MyFlow").delete()
 
-    # Neither get_schedule nor delete_schedule permitted -> must raise
+    # Events-only IAM (both DeleteSchedule & GetSchedule denied):
+    # - Legacy UTC flow (require_scheduler_cleanup=False) succeeds
+    # - Flow that previously used Scheduler (require_scheduler_cleanup=True) raises
     scheduler.get_schedule.side_effect = _access_denied("GetSchedule")
+    assert EventBridgeClient("MyFlow").delete() == ok
     with pytest.raises(ClientError, match="AccessDeniedException"):
-        EventBridgeClient("MyFlow").delete()
+        EventBridgeClient("MyFlow").require_scheduler_cleanup(True).delete()
 
     # Non-missing/non-access-denied errors must propagate
     events.remove_targets.side_effect = _validation_error("RemoveTargets")
     with pytest.raises(ClientError, match="ValidationException"):
         EventBridgeClient("MyFlow").delete()
+
+
+def test_event_bridge_legacy_events_only_iam_utc_flows_succeed(eb_clients):
+    _, scheduler = eb_clients
+    scheduler.delete_schedule.side_effect = _access_denied("DeleteSchedule")
+    scheduler.get_schedule.side_effect = _access_denied("GetSchedule")
+
+    # Legacy UTC deploy and schedule reset succeed without scheduler:* permissions
+    assert (
+        EventBridgeClient("MyFlow")
+        .cron("0 0 * * ? *")
+        .timezone(None)
+        .role_arn("arn:aws:iam::1:role/eb")
+        .state_machine_arn("arn:aws:states:us-east-1:1:stateMachine:MyFlow")
+        .schedule()
+    ) == "MyFlow"
+    EventBridgeClient("MyFlow").cron(None).schedule()
+
+    # But if this flow previously used Scheduler, unconfirmed cleanup must fail loudly
+    with pytest.raises(ClientError, match="AccessDeniedException"):
+        (
+            EventBridgeClient("MyFlow")
+            .cron("0 0 * * ? *")
+            .timezone(None)
+            .require_scheduler_cleanup(True)
+            .role_arn("arn:aws:iam::1:role/eb")
+            .state_machine_arn("arn:aws:states:us-east-1:1:stateMachine:MyFlow")
+            .schedule()
+        )
+    with pytest.raises(ClientError, match="AccessDeniedException"):
+        (
+            EventBridgeClient("MyFlow")
+            .cron(None)
+            .require_scheduler_cleanup(True)
+            .schedule()
+        )
+
+
+def test_sfn_deployment_tracks_scheduler_usage_for_cleanup(mocker, monkeypatch):
+    import metaflow.plugins.aws.step_functions.step_functions as sfn_mod
+
+    def _defn(with_tz):
+        params = {"metaflow.production_token": "tok"}
+        if with_tz:
+            params["metaflow.schedule_timezone"] = "America/New_York"
+        return {
+            "definition": json.dumps(
+                {
+                    "StartAt": "start",
+                    "States": {"start": {"Parameters": {"Parameters": params}}},
+                }
+            )
+        }
+
+    assert _uses_scheduler_in_deployment(_defn(True)) is True
+    assert _uses_scheduler_in_deployment(_defn(False)) is False
+    assert _uses_scheduler_in_deployment(None) is False
+
+    monkeypatch.setattr(sfn_mod, "SFN_IAM_ROLE", "arn:aws:iam::1:role/sfn")
+    sfn_client = mocker.MagicMock()
+    sfn_client.get.return_value = _defn(True)
+    sfn_client.push.return_value = "arn:aws:states:us-east-1:1:stateMachine:MyFlow"
+    mocker.patch.object(sfn_mod, "StepFunctionsClient", return_value=sfn_client)
+
+    eb_mock = mocker.MagicMock()
+    eb_mock.require_scheduler_cleanup.return_value = eb_mock
+    eb_mock.delete.return_value = {"ResponseMetadata": {"HTTPStatusCode": 200}}
+    mocker.patch.object(sfn_mod, "EventBridgeClient", return_value=eb_mock)
+
+    # Deploy switching back to UTC detects previous Scheduler usage
+    sfn = object.__new__(StepFunctions)
+    sfn.name = "MyFlow"
+    sfn._client = sfn_client
+    sfn._cron = "0 0 * * ? *"
+    sfn._timezone = None
+    sfn._had_scheduler = False
+    sfn._workflow = types.SimpleNamespace(to_json=lambda pretty=False: "{}")
+    sfn.deploy(log_execution_history=False)
+    assert sfn._had_scheduler is True
+
+    # Delete also forwards had_scheduler=True from existing state machine definition
+    StepFunctions.delete("MyFlow")
+    eb_mock.require_scheduler_cleanup.assert_called_with(True)
 
 
 def test_event_bridge_switch_raises_if_cleanup_unconfirmed(eb_clients):
