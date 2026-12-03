@@ -78,6 +78,14 @@ class TimeoutDecorator(StepDecorator):
     ):
         signal.alarm(0)
 
+    def task_exception(
+        self, exception, step_name, flow, graph, retry_count, max_user_code_retries
+    ):
+        # task_post_step only runs when the step returns. Disarm the alarm here too,
+        # otherwise it can still fire while the failed task is being persisted.
+        signal.alarm(0)
+        return False
+
     def _sigalrm_handler(self, signum, frame):
         def pretty_print_stack():
             for line in traceback.format_stack():
