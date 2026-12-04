@@ -28,7 +28,13 @@ VIEWER_PATH = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "card_viewer", "viewer.html"
 )
 
-CARD_VIEWER_HTML = open(VIEWER_PATH).read()
+
+def _read_viewer_html():
+    with open(VIEWER_PATH, "r", encoding="utf-8") as f:
+        return f.read()
+
+
+CARD_VIEWER_HTML = _read_viewer_html()
 
 TASK_CACHE = {}
 
@@ -204,20 +210,16 @@ class CardViewerRoutes(BaseHTTPRequestHandler):
 
     run_watcher: RunWatcher = None
 
+    def _clean_path(self):
+        return urlparse("/" + self.path.lstrip("/")).path
+
     def do_GET(self):
-        try:
-            _, path = self.path.split("/", 1)
-            try:
-                prefix, suffix = path.split("/", 1)
-            except:
-                prefix = path
-                suffix = None
-        except:
-            prefix = None
+        path = self._clean_path().lstrip("/")
+        prefix, _, suffix = path.partition("/")
         if prefix in self.ROUTES:
-            self.ROUTES[prefix](self, suffix)
+            self.ROUTES[prefix](self, suffix or None)
         else:
-            self._response(open(VIEWER_PATH).read().encode("utf-8"))
+            self._response(_read_viewer_html().encode("utf-8"))
 
     def get_runinfo(self, suffix):
         run_id_changed = self.card_options.refresh_run()
@@ -276,45 +278,40 @@ class CardViewerRoutes(BaseHTTPRequestHandler):
         }
         self._response(resp, is_json=True)
 
-    def get_card(self, suffix):
-        _suffix = urlparse(self.path).path
-        _, flow, run_id, step, task_id, card_hash = _suffix.strip("/").split("/")
-
-        pathspec = "/".join([flow, run_id, step, task_id])
+    def _resolve_card(self):
+        parts = self._clean_path().strip("/").split("/")
+        if len(parts) != 6 or not all(parts):
+            self._response({"status": "Invalid Request"}, is_json=True, code=400)
+            return None
+        _, flow, run_id, step, task_id, card_hash = parts
+        pathspec = "/".join((flow, run_id, step, task_id))
         cards = list(
             cards_for_task(
                 self.card_options.flow_datastore, pathspec, card_hash=card_hash
             )
         )
-        if len(cards) == 0:
-            self._response({"status": "Card Not Found"}, code=404)
+        if not cards:
+            self._response({"status": "Card Not Found"}, is_json=True, code=404)
+            return None
+        return cards[0], step, task_id
+
+    def get_card(self, suffix):
+        resolved = self._resolve_card()
+        if resolved is None:
             return
-        selected_card = cards[0]
+        selected_card, _, _ = resolved
         self._response(selected_card.get().encode("utf-8"))
 
     def get_data(self, suffix):
-        _suffix = urlparse(self.path).path
-        _, flow, run_id, step, task_id, card_hash = _suffix.strip("/").split("/")
-        pathspec = "/".join([flow, run_id, step, task_id])
-        cards = list(
-            cards_for_task(
-                self.card_options.flow_datastore, pathspec, card_hash=card_hash
-            )
-        )
-        if len(cards) == 0:
-            self._response(
-                {
-                    "status": "Card Not Found",
-                },
-                is_json=True,
-                code=404,
-            )
+        resolved = self._resolve_card()
+        if resolved is None:
             return
+        selected_card, step, task_id = resolved
 
         status = "ok"
         try:
             task_object = self.card_options.run_object[step][task_id]
-        except KeyError:
+        except (KeyError, TypeError):
             return self._response(
                 {"status": "Task Not Found", "is_complete": False},
                 is_json=True,
@@ -322,7 +319,6 @@ class CardViewerRoutes(BaseHTTPRequestHandler):
             )
 
         is_complete = task_object.finished
-        selected_card = cards[0]
         card_data = selected_card.get_data()
         if card_data is not None:
             self.log_message(
