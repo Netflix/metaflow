@@ -177,7 +177,11 @@ def cards_for_run(
     card_id=None,
     max_cards=20,
 ):
-    curr_idx = 0
+    """Yield `(task_pathspec, card)` pairs for a run up to `max_cards`."""
+    if run_object is None or (max_cards is not None and max_cards <= 0):
+        return
+
+    yielded = 0
     for step in run_object.steps():
         for task in step.tasks():
             if only_running and task.finished:
@@ -192,10 +196,10 @@ def cards_for_run(
             if card_generator is None:
                 continue
             for card in card_generator:
-                curr_idx += 1
-                if curr_idx >= max_cards:
-                    raise StopIteration
                 yield task.pathspec, card
+                yielded += 1
+                if max_cards is not None and yielded >= max_cards:
+                    return
 
 
 class CardViewerRoutes(BaseHTTPRequestHandler):
