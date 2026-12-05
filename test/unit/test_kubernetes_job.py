@@ -2,7 +2,6 @@
 
 import pytest
 from metaflow.plugins.kubernetes import kubernetes as k8s_mod
-from metaflow.plugins.kubernetes.kube_utils import KubernetesException
 from metaflow.plugins.kubernetes.kubernetes_job import RunningJob
 
 _RUN = {"state": {"running": {}}}
@@ -39,6 +38,7 @@ def _job(statuses, failed=0, extra=None):
 def test_running_job_failure_detection(statuses, failed, extra, exp_reason):
     rj = _job(statuses, failed, extra)
     ok = exp_reason == (0, None)
+    assert rj._has_any_container_failed is (not ok and bool(statuses))
     assert (rj.has_failed, rj.has_succeeded, rj.reason) == (not ok, ok, exp_reason)
 
 
@@ -59,7 +59,7 @@ def test_kubernetes_wait_handles_container_outcomes(mocker, term_args, match):
     k8s._job, msgs = _job([_t(*term_args)]), []
     echo = lambda m, *a, **k: msgs.append(m)
     if match:
-        with pytest.raises(KubernetesException, match=match):
+        with pytest.raises(k8s_mod.KubernetesException, match=match):
             k8s.wait("out", "err", echo=echo)
         assert not any("Task finished with exit code" in m for m in msgs)
     else:
