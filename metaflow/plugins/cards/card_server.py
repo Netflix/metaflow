@@ -28,7 +28,8 @@ VIEWER_PATH = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "card_viewer", "viewer.html"
 )
 
-CARD_VIEWER_HTML = open(VIEWER_PATH).read()
+with open(VIEWER_PATH, encoding="utf-8") as _viewer_file:
+    CARD_VIEWER_HTML = _viewer_file.read()
 
 TASK_CACHE = {}
 
@@ -217,7 +218,8 @@ class CardViewerRoutes(BaseHTTPRequestHandler):
         if prefix in self.ROUTES:
             self.ROUTES[prefix](self, suffix)
         else:
-            self._response(open(VIEWER_PATH).read().encode("utf-8"))
+            with open(VIEWER_PATH, encoding="utf-8") as _viewer_file:
+                self._response(_viewer_file.read().encode("utf-8"))
 
     def get_runinfo(self, suffix):
         run_id_changed = self.card_options.refresh_run()
@@ -278,7 +280,11 @@ class CardViewerRoutes(BaseHTTPRequestHandler):
 
     def get_card(self, suffix):
         _suffix = urlparse(self.path).path
-        _, flow, run_id, step, task_id, card_hash = _suffix.strip("/").split("/")
+        parts = _suffix.strip("/").split("/")
+        if len(parts) != 6 or any(not part for part in parts):
+            self._response({"status": "Invalid Request"}, is_json=True, code=400)
+            return
+        _, flow, run_id, step, task_id, card_hash = parts
 
         pathspec = "/".join([flow, run_id, step, task_id])
         cards = list(
@@ -287,14 +293,18 @@ class CardViewerRoutes(BaseHTTPRequestHandler):
             )
         )
         if len(cards) == 0:
-            self._response({"status": "Card Not Found"}, code=404)
+            self._response({"status": "Card Not Found"}, is_json=True, code=404)
             return
         selected_card = cards[0]
         self._response(selected_card.get().encode("utf-8"))
 
     def get_data(self, suffix):
         _suffix = urlparse(self.path).path
-        _, flow, run_id, step, task_id, card_hash = _suffix.strip("/").split("/")
+        parts = _suffix.strip("/").split("/")
+        if len(parts) != 6 or any(not part for part in parts):
+            self._response({"status": "Invalid Request"}, is_json=True, code=400)
+            return
+        _, flow, run_id, step, task_id, card_hash = parts
         pathspec = "/".join([flow, run_id, step, task_id])
         cards = list(
             cards_for_task(
