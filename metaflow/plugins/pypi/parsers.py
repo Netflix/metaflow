@@ -184,7 +184,8 @@ def conda_environment_yml_parser(content: str):
 
     The file must contain a 'dependencies:' line, after which each dependency line
     appears with a '- ' prefix. Python can appear as 'python=3.9', etc.; other
-    packages as 'numpy=1.21.2' or simply 'numpy'. Non-compliant lines raise  ParserValueError.
+    packages as 'numpy=1.21.2', simply 'numpy', or with a channel prefix such as
+    'conda-forge::numpy=1.26'. Non-compliant lines raise ParserValueError.
 
     Parameters
     ----------
@@ -212,10 +213,14 @@ def conda_environment_yml_parser(content: str):
 
     inside_dependencies = False
 
-    # Basic pattern for lines like "numpy=1.21.2"
-    # Group 1: package name
+    # Basic pattern for lines like "numpy=1.21.2" or
+    # "pytorch/label/nightly::pytorch=2.5".
+    # Group 1: package name, including an optional channel prefix
     # Group 2: optional operator + version (could be "=1.21.2", "==1.21.2", etc.)
-    line_regex = re.compile(r"^([A-Za-z0-9_\-\.]+)(\s*[=<>!~].+\s*)?$")
+    line_regex = re.compile(
+        r"^((?:[A-Za-z0-9_\-\./]+::)?[A-Za-z0-9_\-\.]+)"
+        r"(\s*[=<>!~].+\s*)?$"
+    )
     inline_comment_pattern = re.compile(r"\s+#.*$")
 
     for line in content.splitlines():

@@ -1,3 +1,5 @@
+import pytest
+
 from metaflow.plugins.pypi.parsers import (
     requirements_txt_parser,
     conda_environment_yml_parser,
@@ -83,6 +85,38 @@ def test_yml_parser():
     assert result["python"] == "3.10.*"
     assert result["packages"]["dummypkg"] == "1.1.1"
     assert result["packages"]["anotherpkg"] == "0.0.1"
+
+
+@pytest.mark.parametrize(
+    ("dependency", "package_name", "version"),
+    [
+        ("numpy=1.26", "numpy", "1.26"),
+        ("conda-forge::numpy=1.26", "conda-forge::numpy", "1.26"),
+        (
+            "pytorch/label/nightly::pytorch=2.5",
+            "pytorch/label/nightly::pytorch",
+            "2.5",
+        ),
+    ],
+)
+def test_yml_parser_channel_prefixed_dependencies(
+    dependency, package_name, version
+):
+    result = conda_environment_yml_parser(
+        f"dependencies:\n  - {dependency}\n"
+    )
+
+    assert result["python"] is None
+    assert result["packages"] == {package_name: version}
+
+
+@pytest.mark.parametrize(
+    "dependency",
+    ["::numpy=1.26", "conda-forge:::numpy=1.26"],
+)
+def test_yml_parser_rejects_malformed_channel_prefixes(dependency):
+    with pytest.raises(ParserValueError):
+        conda_environment_yml_parser(f"dependencies:\n  - {dependency}\n")
 
 
 def test_requirements_parser():
