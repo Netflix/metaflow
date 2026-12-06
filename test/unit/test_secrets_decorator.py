@@ -175,8 +175,40 @@ def test_validate_env_vars_rejects_weird_keys(weird_key):
 
 @pytest.mark.parametrize(
     "attr_val",
-    [False, True, 0, 1, 1.5, "role-a"],
-    ids=["false", "true", "zero", "one", "float", "str"],
+    [
+        False,
+        True,
+        0,
+        1,
+        1.5,
+        "role-a",
+        "False",
+        "True",
+        "false",
+        "true",
+        "null",
+        "123",
+        "1.5",
+        "[1]",
+        '{"a": 1}',
+    ],
+    ids=[
+        "bool-false",
+        "bool-true",
+        "zero",
+        "one",
+        "float",
+        "str",
+        "str-False",
+        "str-True",
+        "str-false",
+        "str-true",
+        "str-null",
+        "str-int",
+        "str-float",
+        "str-list",
+        "str-dict",
+    ],
 )
 def test_decorator_spec_roundtrips_booleans_and_scalars(attr_val):
     class _TestDeco(StepDecorator):
@@ -199,6 +231,84 @@ def test_extract_decorator_spec_parses_bool_literals(raw_val, expected):
     )
     assert has_args is True
     assert deco.attributes["allow_override"] is expected
+
+
+def test_quoted_bool_string_preserved_for_bool_default_attribute():
+    deco, _ = extract_step_decorator_from_decospec('secrets:allow_override="False"')
+    assert deco.attributes["allow_override"] == "False"
+    assert type(deco.attributes["allow_override"]) is str
+
+    serialized = deco.make_decorator_spec()
+    assert 'allow_override=\\"False\\"' in serialized
+
+    worker_deco, _ = extract_step_decorator_from_decospec(serialized)
+    assert worker_deco.attributes["allow_override"] == "False"
+    assert type(worker_deco.attributes["allow_override"]) is str
+
+
+@pytest.mark.parametrize(
+    "spec, expected_id",
+    [
+        ("card:id=False", "False"),
+        ("card:id=True", "True"),
+        ('card:id="False"', "False"),
+        ('card:id="True"', "True"),
+        ('card:id="false"', "false"),
+        ('card:id="true"', "true"),
+        ('card:id="123"', "123"),
+    ],
+)
+def test_card_id_string_preserved_across_spec_roundtrip_and_task_pre_step(
+    mocker, monkeypatch, spec, expected_id
+):
+    from metaflow.plugins.cards.card_decorator import CardDecorator
+
+    deco, _ = extract_step_decorator_from_decospec(spec)
+    assert deco.attributes["id"] == expected_id
+    assert type(deco.attributes["id"]) is str
+
+    serialized = deco.make_decorator_spec()
+    assert f'id=\\"{expected_id}\\"' in serialized
+
+    worker_deco, _ = extract_step_decorator_from_decospec(serialized)
+    assert worker_deco.attributes["id"] == expected_id
+    assert type(worker_deco.attributes["id"]) is str
+
+    monkeypatch.setattr(CardDecorator, "_GLOBAL_CARD_INFO", {})
+    monkeypatch.setattr(CardDecorator, "total_decos_on_step", {})
+    monkeypatch.setattr(CardDecorator, "_called_once", {})
+    monkeypatch.setattr(CardDecorator, "step_counter", 0)
+    monkeypatch.setattr(CardDecorator, "card_creator", None)
+    monkeypatch.setattr(CardDecorator, "task_finished_decos", 0)
+    monkeypatch.setattr(CardDecorator, "_config_values", None)
+    monkeypatch.setattr(CardDecorator, "_config_file_name", None)
+
+    fake_collector = mocker.Mock()
+    fake_collector._add_card.return_value = {"uuid": "card-uuid-1"}
+    fake_current = mocker.Mock(card=fake_collector)
+    monkeypatch.setattr("metaflow.plugins.cards.card_decorator.current", fake_current)
+    monkeypatch.setattr(
+        "metaflow.plugins.cards.card_decorator.CardCreator", mocker.Mock()
+    )
+    monkeypatch.setattr(
+        "metaflow.plugins.cards.card_decorator.CardComponentCollector",
+        lambda *a, **kw: fake_collector,
+    )
+
+    flow = mocker.Mock()
+    flow._get_parameters.return_value = []
+    env = mocker.Mock(TYPE="local")
+    datastore = mocker.Mock(TYPE="local", datastore_root="/tmp")
+    metadata = mocker.Mock(TYPE="local")
+    logger = mocker.Mock()
+
+    worker_deco.step_init(flow, None, "start", [worker_deco], env, datastore, logger)
+    worker_deco.task_pre_step(
+        "start", None, metadata, "1", "1", flow, None, 0, 0, None, None
+    )
+
+    assert worker_deco._user_set_card_id == expected_id
+    logger.assert_not_called()
 
 
 @pytest.mark.parametrize("allow_override", [False, True], ids=["false", "true"])
