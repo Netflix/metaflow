@@ -99,12 +99,8 @@ def test_yml_parser():
         ),
     ],
 )
-def test_yml_parser_channel_prefixed_dependencies(
-    dependency, package_name, version
-):
-    result = conda_environment_yml_parser(
-        f"dependencies:\n  - {dependency}\n"
-    )
+def test_yml_parser_channel_prefixed_dependencies(dependency, package_name, version):
+    result = conda_environment_yml_parser(f"dependencies:\n  - {dependency}\n")
 
     assert result["python"] is None
     assert result["packages"] == {package_name: version}
