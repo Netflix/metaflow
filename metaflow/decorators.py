@@ -169,18 +169,21 @@ class Decorator(object):
         # TODO: Do we really want to allow spaces in the names of attributes?!?
         for a in re.split(r""",(?=[\s\w]+=)""", deco_spec):
             name, val = a.split("=", 1)
+            raw_val = val.strip()
             try:
-                val_parsed = json.loads(val.strip().replace('\\"', '"'))
+                val_parsed = json.loads(raw_val.replace('\\"', '"'))
             except json.JSONDecodeError:
                 # In this case, we try to convert to either an int or a float or
                 # leave as is. Prefer ints if possible.
                 try:
-                    val_parsed = int(val.strip())
+                    val_parsed = int(raw_val)
                 except ValueError:
                     try:
-                        val_parsed = float(val.strip())
+                        val_parsed = float(raw_val)
                     except ValueError:
-                        val_parsed = val.strip()
+                        val_parsed = {"True": True, "False": False}.get(
+                            raw_val, raw_val
+                        )
 
             attrs[name.strip()] = val_parsed
 
@@ -204,7 +207,7 @@ class Decorator(object):
             # escaping but for more complex types (typically dictionaries or lists),
             # we dump using JSON.
             for k, v in attrs.items():
-                if isinstance(v, (int, float, str)):
+                if isinstance(v, (int, float, str)) and not isinstance(v, bool):
                     attr_list.append("%s=%s" % (k, str(v)))
                 else:
                     attr_list.append("%s=%s" % (k, json.dumps(v).replace('"', '\\"')))

@@ -3,9 +3,11 @@ import time
 
 import pytest
 
+from metaflow.decorators import StepDecorator, extract_step_decorator_from_decospec
 from metaflow.exception import MetaflowException
 import metaflow.metaflow_config
 from metaflow.plugins.secrets.secrets_decorator import (
+    SecretsDecorator,
     SecretSpec,
     validate_env_vars_across_secrets,
     validate_env_vars_vs_existing_env,
@@ -169,3 +171,79 @@ def test_validate_env_vars_rejects_mistyped_values(bad_value):
 def test_validate_env_vars_rejects_weird_keys(weird_key):
     with pytest.raises(MetaflowException):
         validate_env_vars({weird_key: "v"})
+
+
+@pytest.mark.parametrize(
+    "attr_val",
+    [False, True, 0, 1, 1.5, "role-a"],
+    ids=["false", "true", "zero", "one", "float", "str"],
+)
+def test_decorator_spec_roundtrips_booleans_and_scalars(attr_val):
+    class _TestDeco(StepDecorator):
+        name = "_test_bool_deco"
+        defaults = {"val": None}
+
+    spec = _TestDeco(attributes={"val": attr_val}).make_decorator_spec()
+    _, kwargs = _TestDeco.extract_args_kwargs_from_decorator_spec(spec.split(":", 1)[1])
+    assert kwargs["val"] == attr_val
+    assert type(kwargs["val"]) is type(attr_val)
+
+
+@pytest.mark.parametrize(
+    "raw_val, expected",
+    [("false", False), ("False", False), ("true", True), ("True", True)],
+)
+def test_extract_decorator_spec_parses_bool_literals(raw_val, expected):
+    deco, has_args = extract_step_decorator_from_decospec(
+        f"secrets:allow_override={raw_val}"
+    )
+    assert has_args is True
+    assert deco.attributes["allow_override"] is expected
+
+
+@pytest.mark.parametrize("allow_override", [False, True], ids=["false", "true"])
+def test_secrets_decorator_allow_override_roundtrip_on_worker(
+    mocker, monkeypatch, default_secrets_backend, allow_override
+):
+    monkeypatch.setenv("EXISTING_KEY", "original")
+    provider = mocker.Mock()
+    provider.get_secret_as_dict.return_value = {"EXISTING_KEY": "secret-val"}
+    mocker.patch(
+        "metaflow.plugins.secrets.secrets_decorator.get_secrets_backend_provider",
+        return_value=provider,
+    )
+
+    spec = SecretsDecorator(
+        attributes={"sources": ["t.1"], "allow_override": allow_override}
+    ).make_decorator_spec()
+    assert f"allow_override={str(allow_override).lower()}" in spec
+
+    worker_deco, _ = extract_step_decorator_from_decospec(spec)
+    assert worker_deco.attributes["allow_override"] is allow_override
+
+    args = ("start", None, None, "1", "1", None, None, 0, 0, None, None)
+    if allow_override:
+        worker_deco.task_pre_step(*args)
+        assert os.environ["EXISTING_KEY"] == "secret-val"
+    else:
+        with pytest.raises(MetaflowException):
+            worker_deco.task_pre_step(*args)
+        assert os.environ["EXISTING_KEY"] == "original"
+
+
+@pytest.mark.parametrize("bad_val", ["False", "yes", 1])
+def test_secrets_decorator_rejects_non_bool_allow_override(
+    mocker, monkeypatch, default_secrets_backend, bad_val
+):
+    monkeypatch.setenv("EXISTING_KEY", "original")
+    provider = mocker.Mock()
+    provider.get_secret_as_dict.return_value = {"EXISTING_KEY": "secret-val"}
+    mocker.patch(
+        "metaflow.plugins.secrets.secrets_decorator.get_secrets_backend_provider",
+        return_value=provider,
+    )
+
+    deco = SecretsDecorator(attributes={"sources": ["t.1"], "allow_override": bad_val})
+    with pytest.raises(MetaflowException, match="must be a boolean"):
+        deco.task_pre_step("start", None, None, "1", "1", None, None, 0, 0, None, None)
+    assert os.environ["EXISTING_KEY"] == "original"
