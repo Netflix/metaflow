@@ -453,7 +453,9 @@ def test_new_service_without_limit_header_does_not_yield_unfiltered_records(
     assert yielded == []
 
 
-def test_new_service_without_limit_header_falls_back_to_legacy_listing(monkeypatch):
+def test_new_service_without_limit_header_reuses_the_bulk_response(monkeypatch):
+    """A 200 without X-Limit means the service ignored _limit/_cursor and sent
+    the whole collection, so that response is the listing: no second GET."""
     monkeypatch.setattr(
         ServiceMetadataProvider, "_version", classmethod(_paginating_version)
     )
@@ -462,7 +464,36 @@ def test_new_service_without_limit_header_falls_back_to_legacy_listing(monkeypat
     def fake_request(cls, monitor, path, method, **kwargs):
         calls.append((path, kwargs))
         if "return_headers" in kwargs:
-            return [_record(9)], {}
+            return [_record(1), _record(2)], {}
+        raise AssertionError("the bulk response was already in hand")
+
+    monkeypatch.setattr(ServiceMetadataProvider, "_request", classmethod(fake_request))
+
+    records = list(
+        ServiceMetadataProvider.iter_objects("flow", "run", None, None, "ExampleFlow")
+    )
+
+    # Reused, and still sorted newest first by the client.
+    assert [record["run_number"] for record in records] == [2, 1]
+    assert len(calls) == 1
+    assert calls[0][1] == {"return_headers": True}
+    assert "?" in calls[0][0]
+
+
+def test_exactly_page_sized_response_without_limit_header_refetches(monkeypatch):
+    """A headerless response exactly page_size long is ambiguous -- it could be
+    a truncated page from a service that omits the header -- so it is fetched
+    again without _limit rather than trusted as the complete collection."""
+    monkeypatch.setattr(
+        ServiceMetadataProvider, "_version", classmethod(_paginating_version)
+    )
+    monkeypatch.setattr(service_module, "SERVICE_PAGE_SIZE", 2)
+    calls = []
+
+    def fake_request(cls, monitor, path, method, **kwargs):
+        calls.append((path, kwargs))
+        if "return_headers" in kwargs:
+            return [_record(9), _record(8)], {}
         return [_record(2), _record(1)], True
 
     monkeypatch.setattr(ServiceMetadataProvider, "_request", classmethod(fake_request))
@@ -820,6 +851,9 @@ def test_get_object_internal_returns_none_when_legacy_fallback_404s(monkeypatch)
     monkeypatch.setattr(
         ServiceMetadataProvider, "_version", classmethod(_paginating_version)
     )
+    # One record and a page size of one: an ambiguous probe response, so the
+    # legacy GET -- the only request that can 404 here -- is actually made.
+    monkeypatch.setattr(service_module, "SERVICE_PAGE_SIZE", 1)
     calls = []
 
     def fake_request(cls, monitor, path, method, **kwargs):
@@ -1021,31 +1055,41 @@ def test_flow_iter_uses_iter_objects_not_get_object(fake_service, monkeypatch):
     assert ("flow", "run") not in internal_calls
 
 
-@pytest.mark.parametrize("provider", ["paginating", "legacy", "local"])
-def test_flow_iter_order_and_namespace_parity(provider, fake_service, request):
-    """All providers agree on order, namespace and tag filtering."""
+def _flow_factory(provider, fake_service, request):
+    """Return (make_flow, expected_run_ids) for one of the provider shapes.
+
+    Every shape serves the same flow with odd-numbered runs tagged "prod",
+    oldest-first, so newest-first ordering has to come from the client.
+    """
     if provider == "local":
         # local_flow serves runs 1..3 (prod, dev, prod) oldest-first.
         local_flow = request.getfixturevalue("local_flow")
         metadata_str = local_flow._metaflow.metadata.metadata_str()
-        expected_all = ["3", "2", "1"]
 
         def make_flow(**kwargs):
             return Flow("ExampleFlow", _current_metadata=metadata_str, **kwargs)
 
-    else:
-        fake_service(
-            _runs_collection(),
-            version=(
-                PAGINATING_SERVICE_VERSION
-                if provider == "paginating"
-                else LEGACY_SERVICE_VERSION
-            ),
-        )
-        expected_all = ["5", "4", "3", "2", "1"]
+        return make_flow, ["3", "2", "1"]
 
-        def make_flow(**kwargs):
-            return Flow(_object=dict(_FLOW_RECORD), **kwargs)
+    fake_service(
+        _runs_collection(),
+        version=(
+            PAGINATING_SERVICE_VERSION
+            if provider == "paginating"
+            else LEGACY_SERVICE_VERSION
+        ),
+    )
+
+    def make_flow(**kwargs):
+        return Flow(_object=dict(_FLOW_RECORD), **kwargs)
+
+    return make_flow, ["5", "4", "3", "2", "1"]
+
+
+@pytest.mark.parametrize("provider", ["paginating", "legacy", "local"])
+def test_flow_iter_order_and_namespace_parity(provider, fake_service, request):
+    """All providers agree on order, namespace and tag filtering."""
+    make_flow, expected_all = _flow_factory(provider, fake_service, request)
 
     # Odd run numbers are tagged "prod".
     expected_prod = [run_id for run_id in expected_all if int(run_id) % 2 == 1]
@@ -1058,6 +1102,40 @@ def test_flow_iter_order_and_namespace_parity(provider, fake_service, request):
     assert [r.id for r in unchecked.runs("prod", max_runs=1)] == expected_prod[:1]
     # The namespace and the tags must both match.
     assert list(make_flow(_current_namespace="prod").runs("dev")) == []
+
+
+@pytest.mark.parametrize("provider", ["paginating", "legacy", "local"])
+def test_iter_and_runs_stay_interchangeable(provider, fake_service, request):
+    """The public listing surface is unchanged by streaming: iterating a Flow,
+    runs(), and latest_run all agree, on every provider shape."""
+    make_flow, expected_all = _flow_factory(provider, fake_service, request)
+
+    assert [run.id for run in make_flow(_namespace_check=False)] == expected_all
+    assert [run.id for run in make_flow(_namespace_check=False).runs()] == expected_all
+    assert make_flow(_namespace_check=False).latest_run.id == expected_all[0]
+    # steps()/tasks() keep going through __iter__ via _filtered_children.
+    assert [
+        run.id for run in make_flow(_namespace_check=False)._filtered_children()
+    ] == expected_all
+
+
+def test_flow_runs_filters_system_tags_the_same_way_as_the_client(fake_service):
+    """runs(*tags) matches user and system tags alike, so delegating the filter
+    to the service must not drop system-tagged runs."""
+    service = fake_service(
+        {
+            "/flows/ExampleFlow/runs": [
+                _record(1, system_tags=["user:alice"]),
+                _record(2, system_tags=["user:bob"]),
+                _record(3, tags=["prod"], system_tags=["user:alice"]),
+            ]
+        }
+    )
+    flow = Flow(_object=dict(_FLOW_RECORD), _namespace_check=False)
+
+    assert [run.id for run in flow.runs("user:alice")] == ["3", "1"]
+    assert [run.id for run in flow.runs("user:alice", "prod")] == ["3"]
+    assert service.tag_filters == ["user:alice", "user:alice,prod"]
 
 
 def test_flow_runs_sends_tags_to_a_paginating_service(fake_service, monkeypatch):
@@ -1214,16 +1292,32 @@ def test_legacy_service_iteration_is_one_bulk_get(fake_service):
 
 
 def test_iteration_stays_newest_first_when_service_stops_paginating(fake_service):
-    """A response without X-Limit falls back to the unordered bulk listing,
-    which the client sorts newest first."""
+    """A response without X-Limit is the whole collection already: the client
+    sorts it newest first and does not fetch it a second time."""
     service = fake_service(_runs_collection(), honor_pagination=False)
     path = "/flows/ExampleFlow/runs"
 
     flow = Flow(_object=dict(_FLOW_RECORD), _namespace_check=False)
 
     assert flow.latest_run.id == "5"
-    assert service.calls == [(path, 0), (path, None)]
+    assert service.calls == [(path, 0)]
+
+    del service.calls[:]
     assert [run.id for run in flow] == ["5", "4", "3", "2", "1"]
+    assert service.calls == [(path, 0)]
+
+
+def test_unpaginated_fallback_still_applies_the_namespace_filter(fake_service):
+    """The reused response is unfiltered, so the client has to filter it."""
+    service = fake_service(_runs_collection(), honor_pagination=False)
+
+    flow = Flow(_object=dict(_FLOW_RECORD), _current_namespace="prod")
+    # Constructing the Flow already lists runs once (is_in_namespace).
+    del service.calls[:]
+
+    # Odd run numbers are tagged "prod".
+    assert [run.id for run in flow] == ["5", "3", "1"]
+    assert service.calls == [("/flows/ExampleFlow/runs", 0)]
 
 
 def test_local_task_with_a_single_artifact_yields_it(monkeypatch):
@@ -1333,20 +1427,40 @@ def test_subclass_customising_reads_keeps_iteration_on_get_object(
     assert provider.calls == [override]
 
 
-def test_subclass_customising_reads_still_paginates_filtered_listings(
-    fake_service, recording_provider
+@pytest.mark.parametrize("override", ["get_object", "_get_object_internal"])
+def test_subclass_customising_reads_rejects_server_side_filters(
+    override, fake_service, recording_provider
 ):
-    """Filtered listings paginate even when a subclass overrides reads."""
+    """Filters have no paginated endpoint to go to once reads are overridden,
+    and paginating around the override would skip it, so they are rejected."""
     service = fake_service(_runs_collection())
-    provider = recording_provider("_get_object_internal")
+    provider = recording_provider(override)
 
     flow = Flow(_object=dict(_FLOW_RECORD), _namespace_check=False)
-    runs = flow.runs(_filters={"status:eq": "failed"})
 
-    # The fake service ignores the filter itself; only the routing matters.
-    assert [run.id for run in runs] == ["5", "4", "3", "2", "1"]
+    with pytest.raises(MetaflowException, match="overrides get_object reads"):
+        list(flow.runs(_filters={"status:eq": "failed"}))
+
     assert provider.calls == []
-    assert service.calls == [("/flows/ExampleFlow/runs", 0)]
+    assert service.calls == []
+
+
+@pytest.mark.parametrize("override", ["get_object", "_get_object_internal"])
+def test_subclass_customising_reads_still_filters_tags_client_side(
+    override, fake_service, recording_provider
+):
+    """required_tags is only a hint, so tag filtering keeps working through the
+    override with no server-side filter."""
+    service = fake_service(_runs_collection())
+    provider = recording_provider(override)
+
+    flow = Flow(_object=dict(_FLOW_RECORD), _namespace_check=False)
+
+    # Odd run numbers are tagged "prod".
+    assert [run.id for run in flow.runs("prod")] == ["5", "3", "1"]
+    assert provider.calls == [override]
+    # The override's listing carries no _tags:all.
+    assert service.tag_filters == [None]
 
 
 def test_subclass_overriding_iter_objects_keeps_streaming(

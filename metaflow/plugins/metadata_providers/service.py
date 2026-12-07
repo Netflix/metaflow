@@ -487,15 +487,26 @@ class ServiceMetadataProvider(MetadataProvider):
                         "upgrade your service."
                         % cls._MIN_SERVICE_VERSION_WITH_CURSOR_PAGINATION
                     )
-                legacy = cls._legacy_get_collection(
-                    obj_type,
-                    obj_order,
-                    sub_type,
-                    filters,
-                    attempt,
-                    *args,
-                    raise_on_missing=raise_on_missing,
-                )
+                # No X-Limit means the service ignored _limit/_cursor and
+                # answered with the whole collection, so this response already
+                # is the bulk listing -- reuse it instead of fetching it twice.
+                # The one ambiguous case is a response exactly page_size long:
+                # it could be a _limit-honoring service that omits the header,
+                # so re-fetch without _limit rather than risk treating a
+                # truncated page as complete.
+                legacy = records
+                if legacy is not None and len(legacy) == page_size:
+                    legacy = cls._legacy_get_collection(
+                        obj_type,
+                        obj_order,
+                        sub_type,
+                        filters,
+                        attempt,
+                        *args,
+                        raise_on_missing=raise_on_missing,
+                    )
+                else:
+                    legacy = MetadataProvider._apply_filter(legacy or [], filters)
                 # Bulk listings are unordered; sort to keep newest first.
                 for record in MetadataProvider._newest_first(legacy):
                     yield record
@@ -577,9 +588,10 @@ class ServiceMetadataProvider(MetadataProvider):
     def iter_objects(cls, obj_type, sub_type, filters, attempt, *args, **kwargs):
         """Stream collection listings using cursor pagination when the service supports it.
 
-        Unpaginated collections, and unfiltered listings on subclasses that
-        override get_object reads, use the get_object-backed base implementation.
-        ``required_tags`` is only sent to the service on the paginated path.
+        Unpaginated collections, and listings on subclasses that override
+        get_object reads, use the get_object-backed base implementation; such
+        subclasses cannot serve ``query_filters`` at all. ``required_tags`` is
+        only sent to the service on the paginated path.
 
         Like the base implementation, this is a generator: argument validation
         and capability errors surface when iteration starts, not at call time.
@@ -604,11 +616,20 @@ class ServiceMetadataProvider(MetadataProvider):
                 % cls._MIN_SERVICE_VERSION_WITH_CURSOR_PAGINATION
             )
 
-        # Filtered listings ignore read overrides: only paginated endpoints
-        # support filters.
-        if (
-            not query_filters and cls._overrides_materialized_listing()
-        ) or not cls._paginates(sub_type, attempt):
+        # Server-side filters only exist on the paginated endpoints, so a
+        # subclass that routes reads through its own get_object cannot have
+        # them: silently paginating around the override would answer with
+        # records the override never saw.
+        if query_filters and cls._overrides_materialized_listing():
+            raise MetaflowException(
+                "Server-side metadata filters are not supported by %s because "
+                "it overrides get_object reads. Override iter_objects to opt "
+                "in to paginated, filtered listings." % cls.__name__
+            )
+
+        if cls._overrides_materialized_listing() or not cls._paginates(
+            sub_type, attempt
+        ):
             records = super(ServiceMetadataProvider, cls).iter_objects(
                 obj_type,
                 sub_type,
