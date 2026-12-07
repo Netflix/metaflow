@@ -159,7 +159,7 @@ def test_conda_parser_channel_pinned_python_version():
     result = conda_environment_yml_parser(content)
 
     assert result["python"] == "3.10"
-    assert "conda-forge::python" not in result["packages"]
+    assert result["packages"]["conda-forge::python"] == "3.10"
 
 
 @pytest.mark.parametrize(

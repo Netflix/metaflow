@@ -264,6 +264,8 @@ def conda_environment_yml_parser(content: str):
                     f"Multiple Python version specs detected: '{dep_line}'"
                 )
             python_version = version_spec
+            if "::" in pkg_name:
+                packages[pkg_name] = version_spec
         else:
             packages[pkg_name] = version_spec
 
