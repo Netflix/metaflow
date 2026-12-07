@@ -1163,6 +1163,10 @@ class MetaflowData(object):
         self._artifacts = dict((art.id, art) for art in artifacts)
 
     def __getattr__(self, name: str):
+        # copy, deepcopy and unpickling skip __init__; without this guard the
+        # lookup of self._artifacts below would recurse into __getattr__.
+        if name == "_artifacts":
+            raise AttributeError(name)
         if name not in self._artifacts:
             raise AttributeError(name)
         return self._artifacts[name].data
