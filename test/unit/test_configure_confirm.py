@@ -32,7 +32,10 @@ def test_import_respects_overwrite_answer(config_dir, answer, expected):
     new_config.write_text(json.dumps(NEW))
 
     CliRunner().invoke(
-        configure_cmd.cli, ["configure", "import", str(new_config)], input=answer
+        configure_cmd.cli,
+        ["configure", "import", "--profile", "", str(new_config)],
+        input=answer,
+        catch_exceptions=False,
     )
 
     assert read_config(config_dir) == expected
@@ -42,7 +45,10 @@ def test_sandbox_keeps_config_when_declined(config_dir):
     magic = base64.b64encode(zlib.compress(json.dumps(NEW).encode())).decode()
 
     CliRunner().invoke(
-        configure_cmd.cli, ["configure", "sandbox"], input="n\n%s\n" % magic
+        configure_cmd.cli,
+        ["configure", "sandbox"],
+        input="n\n%s\n" % magic,
+        catch_exceptions=False,
     )
 
     assert read_config(config_dir) == EXISTING
@@ -59,8 +65,12 @@ def test_kubernetes_stops_on_local_datastore(config_dir, mocker):
     persist_env = mocker.patch.object(configure_cmd, "persist_env")
 
     result = CliRunner().invoke(
-        configure_cmd.cli, ["configure", "kubernetes"], input="y\nn\nn\n"
+        configure_cmd.cli,
+        ["configure", "kubernetes"],
+        input="y\nn\nn\n",
+        catch_exceptions=False,
     )
 
+    assert "Cannot run Kubernetes with local datastore" in result.output
     assert result.exit_code != 0
     persist_env.assert_not_called()
