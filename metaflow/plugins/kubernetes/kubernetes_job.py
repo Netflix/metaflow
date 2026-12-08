@@ -3,6 +3,7 @@ import math
 import random
 import time
 
+
 from metaflow.exception import MetaflowException
 from metaflow.metaflow_config import (
     KUBERNETES_SECRETS,
@@ -675,32 +676,24 @@ class RunningJob(object):
 
         return True
 
-    @property
     def _has_any_container_failed(self):
-        container_statuses = self._pod.get("status", {}).get("container_statuses", [])
-        if not container_statuses:
-            return False
-
-        for cstatus in container_statuses:
-            # If the terminated field is not set, the pod is still running. Too early
-            # to determine if any container failed.
-            terminated = cstatus.get("state", {}).get("terminated", {})
-            if not terminated:
-                return False
-
-            # If the terminated field is set but the `finished_at` field is not set,
-            # the pod is still considered as running. Too early to determine if any
-            # container failed.
-            if not terminated.get("finished_at"):
-                return False
-
-            # If finished_at is set AND reason is Error, it means that the
-            # container failed.
-            if terminated.get("reason", "").lower() == "error":
+        statuses = self._pod.get("status", {}).get("container_statuses") or []
+        for status in statuses:
+            terminated = (status.get("state") or {}).get("terminated")
+            if terminated is None:
+                # Still running/waiting: keep inspecting the remaining containers
+                continue
+            exit_code = terminated.get("exit_code")
+            reason = (terminated.get("reason") or "").lower()
+            # Any non-zero exit (137/OOMKilled, ContainerCannotRun, StartError, ...)
+            # or an explicit failure reason counts as failure.
+            if (exit_code not in (None, 0)) or reason in (
+                "error",
+                "oomkilled",
+                "containercannotrun",
+                "starterror",
+            ):
                 return True
-
-        # If none of the containers are marked as failed, the pod is not
-        # considered failed.
         return False
 
     @property
@@ -740,43 +733,50 @@ class RunningJob(object):
         return not self.is_done and not self.is_running
 
     @property
+    def has_failed(self):
+        if not self.is_done:
+            return False
+        return (
+            bool(self._job.get("status", {}).get("failed"))
+            or self._pod.get("status", {}).get("phase") == "Failed"
+            or self._has_any_container_failed()
+        )
+
+    @property
     def reason(self):
         if self.is_done:
             if self.has_succeeded:
                 return 0, None
             # Best effort since Pod object can disappear on us at anytime
-            else:
-                if self._pod.get("status", {}).get("phase") not in (
-                    "Succeeded",
-                    "Failed",
-                ):
-                    # If pod status is dirty, check for newer status
-                    self._pod = self._fetch_pod()
-                if self._pod:
-                    if self._pod.get("status", {}).get("container_statuses") is None:
-                        # We're done, but no container_statuses is set
-                        # This can happen when the pod is evicted
-                        return None, ": ".join(
-                            filter(
-                                None,
-                                [
-                                    self._pod.get("status", {}).get("reason"),
-                                    self._pod.get("status", {}).get("message"),
-                                ],
-                            )
+            if self._pod.get("status", {}).get("phase") not in ("Succeeded", "Failed"):
+                # If pod status is dirty, check for newer status
+                self._pod = self._fetch_pod()
+            if self._pod:
+                pod_status = self._pod.get("status", {})
+                container_statuses = pod_status.get("container_statuses")
+                if container_statuses is None:
+                    # Done, but no container_statuses (e.g. pod evicted)
+                    return None, ": ".join(
+                        filter(
+                            None, [pod_status.get("reason"), pod_status.get("message")]
                         )
+                    )
 
-                    for k, v in (
-                        self._pod.get("status", {})
-                        .get("container_statuses", [{}])[0]
-                        .get("state", {})
-                        .items()
-                    ):
-                        if v is not None:
-                            return v.get("exit_code"), ": ".join(
-                                filter(
-                                    None,
-                                    [v.get("reason"), v.get("message")],
-                                )
-                            )
+                fallback = None
+                for cs in container_statuses:
+                    for _, v in (cs.get("state") or {}).items():
+                        if v is None:
+                            continue
+                        result = (
+                            v.get("exit_code"),
+                            ": ".join(
+                                filter(None, [v.get("reason"), v.get("message")])
+                            ),
+                        )
+                        if v.get("exit_code") not in (None, 0):
+                            return result  # first failing container wins
+                        if fallback is None:
+                            fallback = result
+                if fallback is not None:
+                    return fallback
         return None, None
