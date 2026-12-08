@@ -182,7 +182,8 @@ def import_from(profile, input_filename):
     echo('"%s"' % input_path, fg="cyan")
 
     # Persist configuration.
-    confirm_overwrite_config(profile)
+    if not confirm_overwrite_config(profile):
+        raise click.Abort()
     persist_env(env_dict, profile)
 
 
@@ -202,8 +203,8 @@ def import_from(profile, input_filename):
     help="Overwrite profile configuration without asking",
 )
 def sandbox(profile, overwrite):
-    if not overwrite:
-        confirm_overwrite_config(profile)
+    if not overwrite and not confirm_overwrite_config(profile):
+        raise click.Abort()
     # Prompt for user input.
     encoded_str = click.prompt(
         "Following instructions from "
@@ -941,7 +942,7 @@ def kubernetes(ctx, profile):
             "\nCannot run Kubernetes with local datastore. Please run"
             " 'metaflow configure aws' or 'metaflow configure azure'."
         )
-        click.Abort()
+        ctx.abort()
 
     # Configure remote metadata.
     if existing_env.get("METAFLOW_DEFAULT_METADATA") == "service":
