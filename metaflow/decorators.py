@@ -161,25 +161,25 @@ class Decorator(object):
         self._ran_init = True
 
     @staticmethod
-    def _is_bare_spec_string(val):
-        # Quote strings that would otherwise deserialize as non-strings, change under
-        # bool-fallback parsing, or lose leading/trailing whitespace.
+    def _parse_spec_value(raw_val):
+        try:
+            return json.loads(raw_val.replace('\\"', '"'))
+        except json.JSONDecodeError:
+            # Prefer ints over floats, otherwise fall back to raw string.
+            for cast in (int, float):
+                try:
+                    return cast(raw_val)
+                except ValueError:
+                    pass
+            return raw_val
+
+    @classmethod
+    def _is_bare_spec_string(cls, val):
+        # Preserve quotes on strings that strip whitespace or parse as non-strings/bools.
         if val in ("True", "False") or val != val.strip():
             return False
-        try:
-            json.loads(val.replace('\\"', '"'))
-            return False
-        except json.JSONDecodeError:
-            pass
-        try:
-            int(val)
-            return False
-        except ValueError:
-            try:
-                float(val)
-                return False
-            except ValueError:
-                return True
+        parsed = cls._parse_spec_value(val)
+        return type(parsed) is str and parsed == val
 
     @classmethod
     def extract_args_kwargs_from_decorator_spec(cls, deco_spec):
@@ -193,29 +193,16 @@ class Decorator(object):
         # TODO: Do we really want to allow spaces in the names of attributes?!?
         for a in re.split(r""",(?=[\s\w]+=)""", deco_spec):
             name, val = a.split("=", 1)
-            attr_name = name.strip()
-            raw_val = val.strip()
-            try:
-                val_parsed = json.loads(raw_val.replace('\\"', '"'))
-            except json.JSONDecodeError:
-                # In this case, we try to convert to either an int or a float or
-                # leave as is. Prefer ints if possible.
-                try:
-                    val_parsed = int(raw_val)
-                except ValueError:
-                    try:
-                        val_parsed = float(raw_val)
-                    except ValueError:
-                        # Coerce Python bool literals only when the attribute defaults to bool,
-                        # preserving string values such as --with card:id=False.
-                        if isinstance(defaults.get(attr_name), bool) and raw_val in (
-                            "True",
-                            "False",
-                        ):
-                            val_parsed = raw_val == "True"
-                        else:
-                            val_parsed = raw_val
-
+            attr_name, raw_val = name.strip(), val.strip()
+            val_parsed = cls._parse_spec_value(raw_val)
+            # Only map Python bool literals when the attribute defaults to bool,
+            # keeping string values like --with card:id=False intact.
+            if (
+                isinstance(val_parsed, str)
+                and isinstance(defaults.get(attr_name), bool)
+                and raw_val in ("True", "False")
+            ):
+                val_parsed = raw_val == "True"
             attrs[attr_name] = val_parsed
 
         return [], attrs
