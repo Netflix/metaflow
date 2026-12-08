@@ -1,10 +1,15 @@
 """Regression tests for async card process timeout handling."""
 
+import asyncio
+import builtins
+import os
 import subprocess
+import sys
 
 import pytest
 
 from metaflow.plugins.cards.card_creator import CardCreator, CardProcessManager
+from metaflow.runner.subprocess_manager import CommandManager, LogReadTimeoutError
 
 CARD_UUID = "card-uuid"
 ASYNC_TIMEOUT = 60
@@ -114,3 +119,88 @@ def test_async_run_replaces_timed_out_process(mocker, card_creator, running_proc
     )
     process, _ = CardProcessManager._get_card_process(CARD_UUID)
     assert process is replacement_process
+
+
+def test_command_manager_async_run_closes_parent_log_fds(mocker, monkeypatch):
+    opened, real_open = [], builtins.open
+
+    def track_open(*args, **kwargs):
+        f = real_open(*args, **kwargs)
+        if str(args[0]).endswith(".log"):
+            opened.append(f)
+        return f
+
+    monkeypatch.setattr(
+        "metaflow.runner.subprocess_manager.open", track_open, raising=False
+    )
+
+    async def _run():
+        cm = CommandManager(
+            [
+                sys.executable,
+                "-c",
+                "import sys; print('out'); print('err', file=sys.stderr)",
+            ]
+        )
+        await cm.async_run()
+        assert len(opened) == 2 and all(f.closed for f in opened)
+        await cm.wait()
+        for stream, text in (("stdout", "out"), ("stderr", "err")):
+            with real_open(cm.log_files[stream], encoding="utf-8") as f:
+                assert text in f.read()
+        cm.cleanup()
+        assert not os.path.exists(cm.temp_dir)
+
+        opened.clear()
+        monkeypatch.setattr(
+            "asyncio.create_subprocess_exec", mocker.Mock(side_effect=OSError("boom"))
+        )
+        bad_cm = CommandManager(["__nonexistent_metaflow_cmd__"])
+        assert await bad_cm.async_run() is None
+        assert len(opened) == 2 and all(f.closed for f in opened)
+        assert not os.path.exists(bad_cm.temp_dir)
+
+    asyncio.run(_run())
+
+
+def test_command_manager_stream_log_timeout_per_line():
+    async def _run():
+        cm = CommandManager(
+            [
+                sys.executable,
+                "-u",
+                "-c",
+                "import time; print('a'); time.sleep(0.05); print('b')",
+            ]
+        )
+        await cm.async_run()
+        try:
+            lines = [
+                line
+                async for _, line in cm.stream_log(
+                    "stdout", timeout_per_line=1.0, log_write_delay=0.01
+                )
+            ]
+            assert lines == ["a", "b"]
+        finally:
+            await cm.wait()
+            cm.cleanup()
+
+        stalled = CommandManager(
+            [sys.executable, "-u", "-c", "import time; print('ready'); time.sleep(5)"]
+        )
+        await stalled.async_run()
+        seen = []
+        try:
+            with pytest.raises(LogReadTimeoutError, match="stream: stdout"):
+                async for _, line in stalled.stream_log(
+                    "stdout", timeout_per_line=0.08, log_write_delay=0.01
+                ):
+                    seen.append(line)
+            assert seen == ["ready"]
+        finally:
+            stalled.process.kill()
+            await stalled.process.wait()
+            stalled.cleanup()
+
+    asyncio.run(_run())
