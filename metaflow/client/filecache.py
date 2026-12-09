@@ -265,14 +265,18 @@ class FileCache(object):
             FileCache._makedirs(dirname)
         except:  # noqa E722
             raise FileCacheException("Could not create directory: %s" % dirname)
-        tmpfile = NamedTemporaryFile(dir=dirname, prefix="dlobj", delete=False)
+        tmp_name = None
         # Now write out the file
         try:
-            tmpfile.write(value)
-            tmpfile.flush()
-            os.rename(tmpfile.name, path)
+            with NamedTemporaryFile(
+                dir=dirname, prefix="dlobj", delete=False
+            ) as tmpfile:
+                tmp_name = tmpfile.name
+                tmpfile.write(value)
+            os.replace(tmp_name, path)
         except:  # noqa E722
-            os.unlink(tmpfile.name)
+            if tmp_name and os.path.exists(tmp_name):
+                os.unlink(tmp_name)
             raise
         size = os.path.getsize(path)
         self._total += size
@@ -294,19 +298,19 @@ class FileCache(object):
         objects = []
         if os.path.exists(self._cache_dir):
             for flow_ds_id in os.listdir(self._cache_dir):
-                root = os.path.join(self._cache_dir, flow_ds_id)
-                if not os.path.isdir(root):
+                flow_dir = os.path.join(self._cache_dir, flow_ds_id)
+                if not os.path.isdir(flow_dir):
                     continue
-                for subdir in os.listdir(root):
-                    root = os.path.join(self._cache_dir, flow_ds_id, subdir)
-                    if not os.path.isdir(root):
+                for subdir in os.listdir(flow_dir):
+                    subdir_path = os.path.join(flow_dir, subdir)
+                    if not os.path.isdir(subdir_path):
                         continue
-                    for obj in os.listdir(root):
-                        sha, ext = os.path.splitext(obj)
-                        if ext in ["cached", "blob"]:
-                            path = os.path.join(root, obj)
-                            objects.insert(
-                                0, (os.path.getctime(path), os.path.getsize(path), path)
+                    for obj in os.listdir(subdir_path):
+                        _, ext = os.path.splitext(obj)
+                        if ext in (".cached", ".blob"):
+                            path = os.path.join(subdir_path, obj)
+                            objects.append(
+                                (os.path.getctime(path), os.path.getsize(path), path)
                             )
 
         self._total = sum(size for _, size, _ in objects)
