@@ -63,3 +63,10 @@ def test_reason_reports_failing_container_not_first():
     ):
         code, msg = rj.reason
         assert code == 137 and "OOMKilled" in msg
+
+
+def test_has_failed_when_parallelism_zero():
+    rj = make_job([RUNNING], phase="Running")
+    rj._job["spec"]["parallelism"] = 0
+    with patch.object(RunningJob, "is_done", True):
+        assert rj.has_failed is True

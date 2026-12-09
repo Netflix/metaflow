@@ -4,6 +4,7 @@ __pycache__/
 *.metaflow
 *.metaflow_spin
 metaflow_card_cache/
+venv/
 
 build/
 dist/

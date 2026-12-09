@@ -645,10 +645,11 @@ class RunningJob(object):
     @property
     def has_failed(self):
         # Either the container is marked as failed or the Job is not allowed to
-        # any more pods
+        # # any more pods
         retval = self.is_done and (
             bool(self._job["status"].get("failed"))
-            or self._has_any_container_failed
+            or (self._pod or {}).get("status", {}).get("phase") == "Failed"
+            or self._has_any_container_failed()
             or (self._job["spec"]["parallelism"] == 0)
         )
         return retval
@@ -731,16 +732,6 @@ class RunningJob(object):
     @property
     def is_waiting(self):
         return not self.is_done and not self.is_running
-
-    @property
-    def has_failed(self):
-        if not self.is_done:
-            return False
-        return (
-            bool(self._job.get("status", {}).get("failed"))
-            or self._pod.get("status", {}).get("phase") == "Failed"
-            or self._has_any_container_failed()
-        )
 
     @property
     def reason(self):
