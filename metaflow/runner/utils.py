@@ -21,24 +21,56 @@ def get_current_cell(ipython):
     return None
 
 
-def format_flowfile(cell):
+def _base_class_name(base):
+    if isinstance(base, ast.Name):
+        return base.id
+    if isinstance(base, ast.Attribute):
+        return base.attr
+    return None
+
+
+def format_flowfile(cell, flow=None):
     """
     Formats the given cell content to create a valid Python script that can be
     executed as a Metaflow flow.
     """
-    flowspec = [
-        x
-        for x in ast.parse(cell).body
-        if isinstance(x, ast.ClassDef) and any(b.id == "FlowSpec" for b in x.bases)
-    ]
+    classes = [x for x in ast.parse(cell).body if isinstance(x, ast.ClassDef)]
 
-    if not flowspec:
-        raise ModuleNotFoundError(
-            "The cell doesn't contain any class that inherits from 'FlowSpec'"
-        )
+    if flow is not None:
+        from metaflow.flowspec import FlowSpec
 
-    lines = cell.splitlines()[: flowspec[0].end_lineno]
-    lines += ["if __name__ == '__main__':", f"    {flowspec[0].name}()"]
+        if not (isinstance(flow, type) and issubclass(flow, FlowSpec)):
+            raise ModuleNotFoundError(
+                "The cell doesn't contain any class that inherits from 'FlowSpec'"
+            )
+        matching = [x for x in classes if x.name == flow.__name__]
+        if not matching:
+            raise ModuleNotFoundError(
+                f"The cell doesn't contain class '{flow.__name__}' that inherits from 'FlowSpec'"
+            )
+        target = matching[-1]
+    else:
+        known_bases = {"FlowSpec"}
+        flowspec = []
+        changed = True
+        while changed:
+            changed = False
+            for x in classes:
+                if x not in flowspec and any(
+                    _base_class_name(b) in known_bases for b in x.bases
+                ):
+                    flowspec.append(x)
+                    known_bases.add(x.name)
+                    changed = True
+
+        if not flowspec:
+            raise ModuleNotFoundError(
+                "The cell doesn't contain any class that inherits from 'FlowSpec'"
+            )
+        target = flowspec[0]
+
+    lines = cell.splitlines()[: target.end_lineno]
+    lines += ["if __name__ == '__main__':", f"    {target.name}()"]
     return "\n".join(lines)
 
 

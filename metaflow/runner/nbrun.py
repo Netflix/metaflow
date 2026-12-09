@@ -96,7 +96,7 @@ class NBRunner(object):
             delete=False,
         )
 
-        self.tmp_flow_file.write(format_flowfile(self.cell))
+        self.tmp_flow_file.write(format_flowfile(self.cell, flow=self.flow))
         self.tmp_flow_file.flush()
         self.tmp_flow_file.close()
 
