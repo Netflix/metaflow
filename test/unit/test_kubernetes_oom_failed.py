@@ -6,7 +6,7 @@ from metaflow.plugins.kubernetes.kubernetes_job import RunningJob
 def make_job(container_statuses, phase="Running", job_failed=None):
     rj = object.__new__(RunningJob)  # skip __init__ (no k8s client needed)
     rj._pod = {"status": {"phase": phase, "container_statuses": container_statuses}}
-    rj._job = {"status": {"failed": job_failed}}
+    rj._job = {"status": {"failed": job_failed}, "spec": {"parallelism": 1}}
     return rj
 
 
@@ -67,6 +67,6 @@ def test_reason_reports_failing_container_not_first():
 
 def test_has_failed_when_parallelism_zero():
     rj = make_job([RUNNING], phase="Running")
-    rj._job["spec"]["parallelism"] = 0
+    rj._job["spec"] = {"parallelism": 0}
     with patch.object(RunningJob, "is_done", True):
         assert rj.has_failed is True
