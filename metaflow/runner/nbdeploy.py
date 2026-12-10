@@ -3,6 +3,7 @@ import tempfile
 from typing import Dict, Optional
 
 from metaflow import Deployer
+from metaflow.runner.click_api import register_flow_selection, unregister_flow_selection
 from metaflow.runner.utils import get_current_cell, format_flowfile
 
 
@@ -109,16 +110,22 @@ class NBDeployer(object):
 
         self.flow_file = self.tmp_flow_file.name
 
-        self.deployer = Deployer(
-            flow_file=self.flow_file,
-            show_output=self.show_output,
-            profile=self.profile,
-            env=self.env_vars,
-            cwd=self.cwd,
-            file_read_timeout=self.file_read_timeout,
-            flow_name=self.flow.__name__,
-            **kwargs,
-        )
+        register_flow_selection(self.flow_file, self.flow.__name__)
+        try:
+            self.deployer = Deployer(
+                flow_file=self.flow_file,
+                show_output=self.show_output,
+                profile=self.profile,
+                env=self.env_vars,
+                cwd=self.cwd,
+                file_read_timeout=self.file_read_timeout,
+                **kwargs,
+            )
+        except Exception:
+            unregister_flow_selection(self.flow_file)
+            if os.path.exists(self.flow_file):
+                os.remove(self.flow_file)
+            raise
 
     def __getattr__(self, name):
         """
@@ -130,4 +137,6 @@ class NBDeployer(object):
         """
         Delete any temporary files created during execution.
         """
-        os.remove(self.flow_file)
+        unregister_flow_selection(self.flow_file)
+        if os.path.exists(self.flow_file):
+            os.remove(self.flow_file)

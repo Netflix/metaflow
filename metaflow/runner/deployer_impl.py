@@ -55,7 +55,6 @@ class DeployerImpl(object):
         env: Optional[Dict] = None,
         cwd: Optional[str] = None,
         file_read_timeout: int = 3600,
-        flow_name: Optional[str] = None,
         **kwargs
     ):
         if self.TYPE is None:
@@ -96,7 +95,7 @@ class DeployerImpl(object):
 
         self.spm = SubprocessManager()
         self.top_level_kwargs = kwargs
-        self.api = MetaflowAPI.from_cli(self.flow_file, start, flow_name=flow_name)
+        self.api = MetaflowAPI.from_cli(self.flow_file, start)
 
     @property
     def to_reload(self) -> List[str]:
