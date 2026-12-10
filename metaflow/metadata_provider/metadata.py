@@ -547,6 +547,13 @@ class MetadataProvider(object):
         if not _is_iterable(tags_to_remove):
             raise MetaflowTaggingError("tags_to_remove must be iterable")
 
+        # Materialize once: validating a generator would exhaust it before the
+        # provider sees it. Re-check emptiness, as a generator is always truthy.
+        tags_to_add = list(tags_to_add)
+        tags_to_remove = list(tags_to_remove)
+        if not tags_to_add and not tags_to_remove:
+            raise MetaflowTaggingError("Must add or remove at least one tag")
+
         # check each tag is valid
         for tag in chain(tags_to_add, tags_to_remove):
             validate_tag(tag)
