@@ -319,3 +319,13 @@ def test_runner_and_deployer_reject_mismatched_flow_name(tmp_path):
     assert helper_deployer.flow_name == "FlowB"
     with pytest.raises(MetaflowException, match="does not match entry point"):
         Runner(str(helper_file), flow_name="FlowA", pylint=False)
+
+    factory_file = tmp_path / "factory_flows.py"
+    factory_file.write_text(
+        TWO_FLOWS_CELL.rsplit("\n", 2)[0]
+        + "\n\ndef make_factory():\n    return lambda: FlowA()\n\n"
+        + "if __name__ == '__main__':\n    make_factory()\n    FlowB()\n"
+    )
+    factory_runner = Runner(str(factory_file), flow_name="FlowB", pylint=False)
+    assert factory_runner.api()._flow_cls.__name__ == "FlowB"
+    assert Deployer(str(factory_file), flow_name="FlowB").flow_name == "FlowB"

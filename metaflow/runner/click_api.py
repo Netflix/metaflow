@@ -246,15 +246,35 @@ def _is_main_guard(node: ast.stmt) -> bool:
     return False
 
 
+def _iter_executed_nodes(nodes: List[ast.AST]):
+    stack = list(reversed(nodes))
+    while stack:
+        node = stack.pop()
+        if isinstance(
+            node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
+        ):
+            continue
+        yield node
+        children = list(ast.iter_child_nodes(node))
+        stack.extend(reversed(children))
+
+
 def _collect_reachable_calls(
-    node: ast.AST,
+    nodes: List[ast.AST],
     functions: Dict[str, ast.AST],
     candidate_names: set,
     visited: set,
     invoked: List[str],
 ) -> None:
-    for child in ast.walk(node):
-        if not (isinstance(child, ast.Call) and isinstance(child.func, ast.Name)):
+    for child in _iter_executed_nodes(nodes):
+        if not isinstance(child, ast.Call):
+            continue
+        if isinstance(child.func, ast.Lambda):
+            _collect_reachable_calls(
+                [child.func.body], functions, candidate_names, visited, invoked
+            )
+            continue
+        if not isinstance(child.func, ast.Name):
             continue
         target = child.func.id
         if target in candidate_names and target not in invoked:
@@ -262,7 +282,7 @@ def _collect_reachable_calls(
         elif target in functions and target not in visited:
             visited.add(target)
             _collect_reachable_calls(
-                functions[target], functions, candidate_names, visited, invoked
+                functions[target].body, functions, candidate_names, visited, invoked
             )
 
 
@@ -295,8 +315,9 @@ def validate_flow_entrypoint(
             search_nodes = [stmt]
         else:
             continue
-        for root in search_nodes:
-            _collect_reachable_calls(root, functions, candidate_names, visited, invoked)
+        _collect_reachable_calls(
+            search_nodes, functions, candidate_names, visited, invoked
+        )
 
     if flow_name not in invoked or any(name != flow_name for name in invoked):
         invoked_desc = ", ".join(invoked) if invoked else "none"
