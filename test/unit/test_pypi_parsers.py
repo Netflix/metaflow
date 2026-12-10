@@ -1,3 +1,5 @@
+import pytest
+
 from metaflow.plugins.pypi.parsers import (
     requirements_txt_parser,
     conda_environment_yml_parser,
@@ -114,3 +116,56 @@ def test_toml_parser():
     assert result["python"] == ">=3.8"
     assert result["packages"]["dummypkg"] == "1.1.1"
     assert result["packages"]["anotherpkg"] == "0.0.1"
+
+
+# Extras come from a set, so unsorted joining made package keys (and
+# therefore environment IDs) depend on PYTHONHASHSEED. Keys must use
+# sorted extras regardless of the order written in the input.
+EXTRAS_CASES = [
+    # (requirement line, expected package key)
+    ("requests[socks,security]>=2", "requests[security,socks]"),
+    ("requests[security,socks]>=2", "requests[security,socks]"),
+    ("requests[security]>=2", "requests[security]"),
+    ("requests>=2", "requests"),
+    (
+        "mylib[zeta,alpha] @ https://example.com/mylib.tar.gz",
+        "mylib[alpha,zeta]@https://example.com/mylib.tar.gz",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    "line,expected_key",
+    EXTRAS_CASES,
+    ids=[case[0] for case in EXTRAS_CASES],
+)
+def test_requirements_parser_extras_sorted(line, expected_key):
+    result = requirements_txt_parser(line + "\n")
+
+    assert list(result["packages"]) == [expected_key]
+
+
+@pytest.mark.parametrize(
+    "line,expected_key",
+    EXTRAS_CASES,
+    ids=[case[0] for case in EXTRAS_CASES],
+)
+def test_toml_parser_extras_sorted(line, expected_key):
+    content = f"""
+[project]
+name = "test-package"
+version = "2020.0.0"
+dependencies = [
+  "{line}",
+]
+"""
+    result = pyproject_toml_parser(content)
+
+    assert list(result["packages"]) == [expected_key]
+
+
+def test_extras_order_does_not_change_package_key():
+    first = requirements_txt_parser("requests[socks,security]>=2\n")
+    second = requirements_txt_parser("requests[security,socks]>=2\n")
+
+    assert first["packages"] == second["packages"]
