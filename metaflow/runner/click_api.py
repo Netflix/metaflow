@@ -270,9 +270,10 @@ def _collect_reachable_calls(
     candidate_names: set,
     visited: set,
     invoked: List[str],
+    in_module_scope: bool = False,
 ) -> None:
     local_funcs, calls = _scan_scope(nodes)
-    current_scope = dict(lexical_scope)
+    current_scope = lexical_scope if in_module_scope else dict(lexical_scope)
     for name, fn in local_funcs.items():
         current_scope[name] = (fn, current_scope)
     for child in calls:
@@ -324,7 +325,12 @@ def validate_flow_entrypoint(
         else:
             continue
         _collect_reachable_calls(
-            search_nodes, top_scope, candidate_names, visited, invoked
+            search_nodes,
+            top_scope,
+            candidate_names,
+            visited,
+            invoked,
+            in_module_scope=True,
         )
 
     if flow_name not in invoked or any(name != flow_name for name in invoked):
