@@ -405,13 +405,16 @@ class CommandManager(object):
             try:
                 # returns when process has been started,
                 # not when it is finished...
-                self.process = await asyncio.create_subprocess_exec(
-                    *self.command,
-                    cwd=self.cwd,
-                    env=self.env,
-                    stdout=open(stdout_logfile, "w", encoding="utf-8"),
-                    stderr=open(stderr_logfile, "w", encoding="utf-8"),
-                )
+                with open(stdout_logfile, "w", encoding="utf-8") as stdout_f, open(
+                    stderr_logfile, "w", encoding="utf-8"
+                ) as stderr_f:
+                    self.process = await asyncio.create_subprocess_exec(
+                        *self.command,
+                        cwd=self.cwd,
+                        env=self.env,
+                        stdout=stdout_f,
+                        stderr=stderr_f,
+                    )
 
                 self.log_files["stdout"] = stdout_logfile
                 self.log_files["stderr"] = stderr_logfile
@@ -478,23 +481,21 @@ class CommandManager(object):
             if position is not None:
                 f.seek(position)
 
+            line_start = time.monotonic()
             while True:
                 # wait for a small time for complete lines to be written to the file
                 # else, there's a possibility that a line may not be completely
                 # written when attempting to read it.
                 # This is not a problem, but improves readability.
-                await asyncio.sleep(log_write_delay)
+                delay = log_write_delay
+                if timeout_per_line is not None:
+                    delay = max(
+                        0.0,
+                        min(delay, timeout_per_line - (time.monotonic() - line_start)),
+                    )
+                await asyncio.sleep(delay)
 
-                try:
-                    if timeout_per_line is None:
-                        line = f.readline()
-                    else:
-                        line = await asyncio.wait_for(f.readline(), timeout_per_line)
-                except asyncio.TimeoutError as e:
-                    raise LogReadTimeoutError(
-                        "Timeout while reading a line from the log file for the "
-                        "stream: %s" % stream
-                    ) from e
+                line = f.readline()
 
                 # when we encounter an empty line
                 if not line:
@@ -503,12 +504,20 @@ class CommandManager(object):
                     # will be written to it
                     if self.process.returncode is not None:
                         break
+                    if (
+                        timeout_per_line is not None
+                        and time.monotonic() - line_start >= timeout_per_line
+                    ):
+                        raise LogReadTimeoutError(
+                            "Timeout while reading a line from the log file for the "
+                            "stream: %s" % stream
+                        )
                     # or the process is still running and more logs could be written to
                     # the file, in which case we continue reading the log file
-                    else:
-                        continue
+                    continue
 
                 position = f.tell()
+                line_start = time.monotonic()
                 yield position, line.rstrip()
 
     async def emit_logs(
@@ -534,8 +543,9 @@ class CommandManager(object):
     def cleanup(self):
         """Clean up log files for a running subprocesses."""
 
-        if self.run_called:
-            shutil.rmtree(self.temp_dir, ignore_errors=True)
+        temp_dir = getattr(self, "temp_dir", None)
+        if temp_dir:
+            shutil.rmtree(temp_dir, ignore_errors=True)
 
     def kill(self, termination_timeout: float = 2):
         """
