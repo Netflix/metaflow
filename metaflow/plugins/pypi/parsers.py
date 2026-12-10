@@ -215,7 +215,9 @@ def conda_environment_yml_parser(content: str):
     # Basic pattern for lines like "numpy=1.21.2"
     # Group 1: package name
     # Group 2: optional operator + version (could be "=1.21.2", "==1.21.2", etc.)
-    line_regex = re.compile(r"^([A-Za-z0-9_\-\.]+)(\s*[=<>!~].+\s*)?$")
+    line_regex = re.compile(
+        r"^([A-Za-z0-9_.-]+(?:::[A-Za-z0-9_.-]+)?)(\s*[=<>!~].+\s*)?$"
+    )
     inline_comment_pattern = re.compile(r"\s+#.*$")
 
     for line in content.splitlines():
@@ -256,12 +258,14 @@ def conda_environment_yml_parser(content: str):
         if version_spec.startswith("="):
             version_spec = version_spec.lstrip("=").strip()
 
-        if pkg_name.lower() == "python":
+        if pkg_name.split("::")[-1].lower() == "python":
             if python_version is not None and version_spec:
                 raise ParserValueError(
                     f"Multiple Python version specs detected: '{dep_line}'"
                 )
             python_version = version_spec
+            if "::" in pkg_name:
+                packages[pkg_name] = version_spec
         else:
             packages[pkg_name] = version_spec
 
