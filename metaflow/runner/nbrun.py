@@ -107,6 +107,7 @@ class NBRunner(object):
             env=self.env_vars,
             cwd=self.base_dir,
             file_read_timeout=self.file_read_timeout,
+            flow_name=self.flow.__name__,
             **kwargs,
         )
 

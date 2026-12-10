@@ -29,12 +29,30 @@ def _base_class_name(base):
     return None
 
 
+def _statement_end_lineno(target, body, total_lines):
+    """Return 1-indexed end line for ``target``, with a Python 3.7 fallback."""
+    end_lineno = getattr(target, "end_lineno", None)
+    if end_lineno is not None:
+        return end_lineno
+    for idx, stmt in enumerate(body):
+        if stmt is target:
+            if idx + 1 < len(body):
+                next_stmt = body[idx + 1]
+                decorator_lines = [
+                    d.lineno for d in getattr(next_stmt, "decorator_list", ())
+                ]
+                return min(decorator_lines + [next_stmt.lineno]) - 1
+            return total_lines
+    return total_lines
+
+
 def format_flowfile(cell, flow=None):
     """
     Formats the given cell content to create a valid Python script that can be
     executed as a Metaflow flow.
     """
-    classes = [x for x in ast.parse(cell).body if isinstance(x, ast.ClassDef)]
+    body = ast.parse(cell).body
+    classes = [x for x in body if isinstance(x, ast.ClassDef)]
 
     if flow is not None:
         from metaflow.flowspec import FlowSpec
@@ -69,7 +87,9 @@ def format_flowfile(cell, flow=None):
             )
         target = flowspec[0]
 
-    lines = cell.splitlines()[: target.end_lineno]
+    raw_lines = cell.splitlines()
+    end_lineno = _statement_end_lineno(target, body, len(raw_lines))
+    lines = raw_lines[:end_lineno]
     lines += ["if __name__ == '__main__':", f"    {target.name}()"]
     return "\n".join(lines)
 

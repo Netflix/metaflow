@@ -218,7 +218,9 @@ def get_inspect_param_obj(p: Union[click.Argument, click.Option], kind: str):
 loaded_modules = {}
 
 
-def extract_flow_class_from_file(flow_file: str) -> FlowSpec:
+def extract_flow_class_from_file(
+    flow_file: str, flow_name: Optional[str] = None
+) -> FlowSpec:
     if not os.path.exists(flow_file):
         raise FileNotFoundError("Flow file not present at '%s'" % flow_file)
 
@@ -248,7 +250,7 @@ def extract_flow_class_from_file(flow_file: str) -> FlowSpec:
         classes = inspect.getmembers(
             module, lambda x: inspect.isclass(x) or isinstance(x, FlowMutator)
         )
-        flow_cls = None
+        candidates = []
 
         for _, kls in classes:
             if isinstance(kls, FlowMutator):
@@ -257,16 +259,23 @@ def extract_flow_class_from_file(flow_file: str) -> FlowSpec:
                 kls is not FlowSpec
                 and kls.__module__ == module_name
                 and issubclass(kls, FlowSpec)
+                and kls not in candidates
             ):
-                if flow_cls is not None and flow_cls != kls:
-                    raise MetaflowException(
-                        "Multiple FlowSpec classes found in %s" % flow_file
-                    )
-                flow_cls = kls
+                candidates.append(kls)
 
-        if flow_cls is None:
+        if flow_name is not None:
+            for kls in candidates:
+                if kls.__name__ == flow_name:
+                    return kls
+            raise MetaflowException(
+                "No FlowSpec class named '%s' found in %s" % (flow_name, flow_file)
+            )
+
+        if len(candidates) > 1:
+            raise MetaflowException("Multiple FlowSpec classes found in %s" % flow_file)
+        if not candidates:
             raise MetaflowException("No FlowSpec class found in %s" % flow_file)
-        return flow_cls
+        return candidates[0]
     finally:
         # Only remove from path if we added it
         if path_was_added:
@@ -300,8 +309,13 @@ class MetaflowAPI(object):
         return self._API_NAME
 
     @classmethod
-    def from_cli(cls, flow_file: str, cli_collection: Callable) -> Callable:
-        flow_cls = extract_flow_class_from_file(flow_file)
+    def from_cli(
+        cls,
+        flow_file: str,
+        cli_collection: Callable,
+        flow_name: Optional[str] = None,
+    ) -> Callable:
+        flow_cls = extract_flow_class_from_file(flow_file, flow_name=flow_name)
 
         with flow_context(flow_cls) as _:
             cli_collection, config_input = config_options_with_config_input(

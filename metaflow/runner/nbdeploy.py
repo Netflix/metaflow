@@ -116,6 +116,7 @@ class NBDeployer(object):
             env=self.env_vars,
             cwd=self.cwd,
             file_read_timeout=self.file_read_timeout,
+            flow_name=self.flow.__name__,
             **kwargs,
         )
 

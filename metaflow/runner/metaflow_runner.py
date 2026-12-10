@@ -337,6 +337,9 @@ class Runner(metaclass=RunnerMeta):
         directory is used.
     file_read_timeout : int, default 3600
         The timeout until which we try to read the runner attribute file (in seconds).
+    flow_name : str, optional, default None
+        Optional FlowSpec class name to select when ``flow_file`` defines multiple
+        ``FlowSpec`` subclasses.
     **kwargs : Any
         Additional arguments that you would pass to `python myflow.py` before
         the `run` command.
@@ -350,6 +353,7 @@ class Runner(metaclass=RunnerMeta):
         env: Optional[Dict[str, str]] = None,
         cwd: Optional[str] = None,
         file_read_timeout: int = 3600,
+        flow_name: Optional[str] = None,
         **kwargs,
     ):
         # these imports are required here and not at the top
@@ -396,7 +400,7 @@ class Runner(metaclass=RunnerMeta):
         self.file_read_timeout = file_read_timeout
         self.spm = SubprocessManager()
         self.top_level_kwargs = kwargs
-        self.api = MetaflowAPI.from_cli(self.flow_file, start)
+        self.api = MetaflowAPI.from_cli(self.flow_file, start, flow_name=flow_name)
 
     def __enter__(self) -> "Runner":
         return self

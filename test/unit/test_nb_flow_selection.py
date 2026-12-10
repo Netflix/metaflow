@@ -5,6 +5,8 @@ from unittest.mock import patch
 import pytest
 
 from metaflow import FlowSpec, step
+from metaflow.exception import MetaflowException
+from metaflow.runner.click_api import extract_flow_class_from_file
 from metaflow.runner.nbdeploy import NBDeployer
 from metaflow.runner.nbrun import NBRunner
 from metaflow.runner.utils import format_flowfile
@@ -124,12 +126,95 @@ def _fake_ipython_module(cell_code):
     return mod
 
 
-def test_nbrunner_and_nbdeployer_write_selected_flow(tmp_path):
-    class FlowA(FlowSpec):
+def test_extract_flow_class_from_file_with_flow_name(tmp_path):
+    class FlowB(FlowSpec):
+        @step
+        def start(self):
+            self.next(self.end)
+
+        @step
+        def end(self):
+            pass
+
+    class TrainFlow(FlowSpec):
         @step
         def start(self):
             pass
 
+    two_file = tmp_path / "two_flows.py"
+    two_file.write_text(format_flowfile(TWO_FLOWS_CELL, flow=FlowB))
+
+    with pytest.raises(MetaflowException, match="Multiple FlowSpec classes found"):
+        extract_flow_class_from_file(str(two_file))
+
+    assert (
+        extract_flow_class_from_file(str(two_file), flow_name="FlowB").__name__
+        == "FlowB"
+    )
+    assert (
+        extract_flow_class_from_file(str(two_file), flow_name="FlowA").__name__
+        == "FlowA"
+    )
+
+    with pytest.raises(MetaflowException, match="No FlowSpec class named 'Missing'"):
+        extract_flow_class_from_file(str(two_file), flow_name="Missing")
+
+    inherited_file = tmp_path / "inherited_flow.py"
+    inherited_file.write_text(format_flowfile(INHERITED_FLOW_CELL, flow=TrainFlow))
+    assert (
+        extract_flow_class_from_file(
+            str(inherited_file), flow_name="TrainFlow"
+        ).__name__
+        == "TrainFlow"
+    )
+
+
+def test_nbrunner_and_nbdeployer_write_and_discover_selected_flow(tmp_path):
+    class FlowB(FlowSpec):
+        @step
+        def start(self):
+            self.next(self.end)
+
+        @step
+        def end(self):
+            pass
+
+    class TrainFlow(FlowSpec):
+        @step
+        def start(self):
+            pass
+
+    for cell_code, flow_cls in (
+        (TWO_FLOWS_CELL, FlowB),
+        (INHERITED_FLOW_CELL, TrainFlow),
+    ):
+        fake_ipython = _fake_ipython_module(cell_code)
+        with patch.dict(sys.modules, {"IPython": fake_ipython}):
+            nb_runner = NBRunner(flow_cls, base_dir=str(tmp_path), pylint=False)
+            try:
+                assert nb_runner.runner.api()._flow_cls.__name__ == flow_cls.__name__
+                with open(nb_runner.tmp_flow_file.name) as f:
+                    content = f.read()
+                assert content.endswith(
+                    f"if __name__ == '__main__':\n    {flow_cls.__name__}()"
+                )
+            finally:
+                nb_runner.cleanup()
+
+            nb_deployer = NBDeployer(flow_cls, base_dir=str(tmp_path))
+            try:
+                assert nb_deployer.deployer.flow_name == flow_cls.__name__
+                with patch(
+                    "metaflow.runner.click_api.MetaflowAPI.from_cli"
+                ) as mock_cli:
+                    deployer_impl = nb_deployer.deployer.argo_workflows()
+                    assert mock_cli.call_args[1]["flow_name"] == flow_cls.__name__
+                    assert deployer_impl.flow_file == nb_deployer.flow_file
+            finally:
+                nb_deployer.cleanup()
+
+
+def test_nbrunner_and_nbdeployer_forward_flow_name(tmp_path):
     class FlowB(FlowSpec):
         @step
         def start(self):
@@ -140,8 +225,9 @@ def test_nbrunner_and_nbdeployer_write_selected_flow(tmp_path):
         with patch("metaflow.runner.nbrun.Runner") as mock_runner:
             nb_runner = NBRunner(FlowB, base_dir=str(tmp_path))
             try:
-                flow_file = mock_runner.call_args.kwargs["flow_file"]
-                with open(flow_file) as f:
+                runner_kwargs = mock_runner.call_args[1]
+                assert runner_kwargs["flow_name"] == "FlowB"
+                with open(runner_kwargs["flow_file"]) as f:
                     content = f.read()
                 assert content.endswith("if __name__ == '__main__':\n    FlowB()")
             finally:
@@ -150,9 +236,41 @@ def test_nbrunner_and_nbdeployer_write_selected_flow(tmp_path):
         with patch("metaflow.runner.nbdeploy.Deployer") as mock_deployer:
             nb_deployer = NBDeployer(FlowB, base_dir=str(tmp_path))
             try:
-                flow_file = mock_deployer.call_args.kwargs["flow_file"]
-                with open(flow_file) as f:
+                deployer_kwargs = mock_deployer.call_args[1]
+                assert deployer_kwargs["flow_name"] == "FlowB"
+                with open(deployer_kwargs["flow_file"]) as f:
                     content = f.read()
                 assert content.endswith("if __name__ == '__main__':\n    FlowB()")
             finally:
                 nb_deployer.cleanup()
+
+
+def test_statement_end_lineno_python37_fallback():
+    import ast
+    from metaflow.runner.utils import _statement_end_lineno
+
+    cell_lines = TWO_FLOWS_CELL.splitlines()
+    body = ast.parse(TWO_FLOWS_CELL).body
+
+    class _NoEndLineno:
+        def __init__(self, node):
+            self.lineno = node.lineno
+
+    targets = [stmt for stmt in body if isinstance(stmt, ast.ClassDef)]
+    wrapped_body = []
+    wrapped_targets = []
+    for stmt in body:
+        if isinstance(stmt, ast.ClassDef):
+            proxy = _NoEndLineno(stmt)
+            wrapped_body.append(proxy)
+            wrapped_targets.append(proxy)
+        else:
+            wrapped_body.append(stmt)
+
+    end_a = _statement_end_lineno(wrapped_targets[0], wrapped_body, len(cell_lines))
+    assert "class FlowB" not in "\n".join(cell_lines[:end_a])
+    assert "class FlowA(FlowSpec):" in "\n".join(cell_lines[:end_a])
+
+    end_b = _statement_end_lineno(wrapped_targets[1], wrapped_body, len(cell_lines))
+    assert "NBRunner" not in "\n".join(cell_lines[:end_b])
+    assert "class FlowB(FlowSpec):" in "\n".join(cell_lines[:end_b])
