@@ -329,3 +329,14 @@ def test_runner_and_deployer_reject_mismatched_flow_name(tmp_path):
     factory_runner = Runner(str(factory_file), flow_name="FlowB", pylint=False)
     assert factory_runner.api()._flow_cls.__name__ == "FlowB"
     assert Deployer(str(factory_file), flow_name="FlowB").flow_name == "FlowB"
+
+    local_helper_file = tmp_path / "local_helper_flows.py"
+    local_helper_file.write_text(
+        TWO_FLOWS_CELL.rsplit("\n", 2)[0]
+        + "\n\ndef main():\n    def unused():\n        FlowA()\n"
+        + "    def launch():\n        FlowB()\n    launch()\n\n"
+        + "if __name__ == '__main__':\n    main()\n"
+    )
+    local_runner = Runner(str(local_helper_file), flow_name="FlowB", pylint=False)
+    assert local_runner.api()._flow_cls.__name__ == "FlowB"
+    assert Deployer(str(local_helper_file), flow_name="FlowB").flow_name == "FlowB"

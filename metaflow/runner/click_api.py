@@ -246,17 +246,22 @@ def _is_main_guard(node: ast.stmt) -> bool:
     return False
 
 
-def _iter_executed_nodes(nodes: List[ast.AST]):
+def _scan_scope(nodes: List[ast.AST]):
+    local_funcs = {}
+    calls = []
     stack = list(reversed(nodes))
     while stack:
         node = stack.pop()
-        if isinstance(
-            node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
-        ):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            local_funcs[node.name] = node
             continue
-        yield node
+        if isinstance(node, (ast.Lambda, ast.ClassDef)):
+            continue
+        if isinstance(node, ast.Call):
+            calls.append(node)
         children = list(ast.iter_child_nodes(node))
         stack.extend(reversed(children))
+    return local_funcs, calls
 
 
 def _collect_reachable_calls(
@@ -266,12 +271,12 @@ def _collect_reachable_calls(
     visited: set,
     invoked: List[str],
 ) -> None:
-    for child in _iter_executed_nodes(nodes):
-        if not isinstance(child, ast.Call):
-            continue
+    local_funcs, calls = _scan_scope(nodes)
+    scoped = {**functions, **local_funcs}
+    for child in calls:
         if isinstance(child.func, ast.Lambda):
             _collect_reachable_calls(
-                [child.func.body], functions, candidate_names, visited, invoked
+                [child.func.body], scoped, candidate_names, visited, invoked
             )
             continue
         if not isinstance(child.func, ast.Name):
@@ -279,10 +284,11 @@ def _collect_reachable_calls(
         target = child.func.id
         if target in candidate_names and target not in invoked:
             invoked.append(target)
-        elif target in functions and target not in visited:
-            visited.add(target)
+        elif target in scoped and id(scoped[target]) not in visited:
+            func_node = scoped[target]
+            visited.add(id(func_node))
             _collect_reachable_calls(
-                functions[target].body, functions, candidate_names, visited, invoked
+                func_node.body, scoped, candidate_names, visited, invoked
             )
 
 
