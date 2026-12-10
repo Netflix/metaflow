@@ -34,6 +34,44 @@ class StepFunctionsSchedulingException(MetaflowException):
     headline = "AWS Step Functions scheduling error"
 
 
+def _get_schedule_timezone_marker(workflow):
+    """Return stored EventBridge Scheduler timezone marker, or None."""
+    if not isinstance(workflow, dict):
+        return None
+    definition = workflow.get("definition")
+    if not isinstance(definition, str):
+        return None
+    try:
+        parsed = json.loads(definition)
+        start_name = parsed.get("StartAt", "start")
+        params = parsed["States"][start_name]["Parameters"]["Parameters"]
+        tz = params.get("metaflow.schedule_timezone")
+        return tz if isinstance(tz, str) and tz else None
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return None
+
+
+def _uses_scheduler_in_deployment(workflow):
+    """Return True if a Step Functions definition used EventBridge Scheduler."""
+    return _get_schedule_timezone_marker(workflow) is not None
+
+
+def _with_schedule_timezone_marker(definition_json, timezone):
+    """Preserve metaflow.schedule_timezone in definition JSON until cleanup."""
+    if not isinstance(definition_json, str) or not timezone:
+        return definition_json
+    try:
+        parsed = json.loads(definition_json)
+        start_name = parsed.get("StartAt", "start")
+        params = parsed["States"][start_name]["Parameters"]["Parameters"]
+        if isinstance(params, dict):
+            params["metaflow.schedule_timezone"] = timezone
+            return json.dumps(parsed, indent=4)
+    except (ValueError, TypeError, KeyError, AttributeError):
+        pass
+    return definition_json
+
+
 class StepFunctions(object):
     def __init__(
         self,
@@ -88,6 +126,10 @@ class StepFunctions(object):
         self._client = StepFunctionsClient()
         self._workflow = self._compile()
         self._cron = self._cron()
+        self._timezone = self._timezone()
+        self._had_scheduler = False
+        self._preserved_schedule_timezone = None
+        self._log_execution_history = False
         self._state_machine_arn = None
 
     def to_json(self):
@@ -98,6 +140,12 @@ class StepFunctions(object):
             # Sometime in the future, we should vendor (or write) a utility
             # that can translate cron specifications into a human-readable
             # format and push to the user for a better UX, someday.
+            if self._timezone:
+                return (
+                    "This workflow triggers automatically "
+                    "via a cron schedule *%s* (timezone *%s*) defined in AWS EventBridge Scheduler."
+                    % (self.event_bridge_rule, self._timezone)
+                )
             return (
                 "This workflow triggers automatically "
                 "via a cron schedule *%s* defined in AWS EventBridge."
@@ -130,10 +178,23 @@ class StepFunctions(object):
                     "METAFLOW_SFN_EXECUTION_LOG_GROUP_ARN "
                     "environment variable."
                 )
+        self._log_execution_history = log_execution_history
+        self._preserved_schedule_timezone = None
+        self._had_scheduler = False
         try:
+            if not self._cron or not self._timezone:
+                self._preserved_schedule_timezone = _get_schedule_timezone_marker(
+                    self._client.get(self.name)
+                )
+                self._had_scheduler = self._preserved_schedule_timezone is not None
+            definition = self.to_json()
+            if self._preserved_schedule_timezone is not None:
+                definition = _with_schedule_timezone_marker(
+                    definition, self._preserved_schedule_timezone
+                )
             self._state_machine_arn = self._client.push(
                 name=self.name,
-                definition=self.to_json(),
+                definition=definition,
                 role_arn=SFN_IAM_ROLE,
                 log_execution_history=log_execution_history,
             )
@@ -160,19 +221,39 @@ class StepFunctions(object):
             self.event_bridge_rule = (
                 EventBridgeClient(self.name)
                 .cron(self._cron)
+                .timezone(self._timezone)
+                .require_scheduler_cleanup(getattr(self, "_had_scheduler", False))
                 .role_arn(EVENTS_SFN_ACCESS_IAM_ROLE)
                 .state_machine_arn(self._state_machine_arn)
                 .schedule()
             )
+            if getattr(self, "_had_scheduler", False) and (
+                not self._cron or not self._timezone
+            ):
+                # Drop the temporary timezone marker only after Scheduler cleanup.
+                self._client.push(
+                    name=self.name,
+                    definition=self.to_json(),
+                    role_arn=SFN_IAM_ROLE,
+                    log_execution_history=getattr(
+                        self, "_log_execution_history", False
+                    ),
+                )
+                self._had_scheduler = False
+                self._preserved_schedule_timezone = None
         except Exception as e:
             raise StepFunctionsSchedulingException(repr(e))
 
     @classmethod
     def delete(cls, name):
-        # Always attempt to delete the event bridge rule.
-        schedule_deleted = EventBridgeClient(name).delete()
+        client = StepFunctionsClient()
+        had_scheduler = _uses_scheduler_in_deployment(client.get(name))
+        # Always attempt to delete the event bridge schedule/rule.
+        schedule_deleted = (
+            EventBridgeClient(name).require_scheduler_cleanup(had_scheduler).delete()
+        )
 
-        sfn_deleted = StepFunctionsClient().delete(name)
+        sfn_deleted = client.delete(name)
 
         if sfn_deleted is None:
             raise StepFunctionsException(
@@ -497,12 +578,21 @@ class StepFunctions(object):
     def _cron(self):
         schedule = self.flow._flow_decorators.get("schedule")
         if schedule:
-            schedule = schedule[0]
-            if schedule.timezone is not None:
-                raise StepFunctionsException(
-                    "Step Functions does not support scheduling with a timezone."
-                )
-            return schedule.schedule
+            return schedule[0].schedule
+        return None
+
+    def _timezone(self):
+        schedule = self.flow._flow_decorators.get("schedule")
+        if schedule and schedule[0].schedule is not None:
+            tz = schedule[0].timezone
+            if tz is not None:
+                if not isinstance(tz, str) or not tz.strip():
+                    raise StepFunctionsException(
+                        "Invalid timezone *%s* for @schedule. "
+                        "Specify a valid IANA timezone name (e.g. America/New_York)."
+                        % (tz,)
+                    )
+                return tz.strip()
         return None
 
     def _process_parameters(self):
@@ -610,6 +700,8 @@ class StepFunctions(object):
         # check.
         if node.name == self.graph.start_step:
             attrs["metaflow.production_token"] = self.production_token
+            if self._cron() and self._timezone():
+                attrs["metaflow.schedule_timezone"] = self._timezone()
 
         # Add env vars from the optional @environment decorator.
         env_deco = [deco for deco in node.decorators if deco.name == "environment"]
