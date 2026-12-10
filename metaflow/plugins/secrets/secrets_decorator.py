@@ -111,7 +111,10 @@ class SecretsDecorator(StepDecorator):
             all_secrets_env_vars.append((secret_spec, env_vars_for_secret))
 
         validate_env_vars_across_secrets(all_secrets_env_vars)
-        if not self.attributes["allow_override"]:
+        allow_override = self.attributes["allow_override"]
+        if allow_override is not None and not isinstance(allow_override, bool):
+            raise MetaflowException("@secrets allow_override must be a boolean")
+        if not allow_override:
             validate_env_vars_vs_existing_env(all_secrets_env_vars)
 
         # By this point

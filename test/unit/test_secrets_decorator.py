@@ -3,9 +3,11 @@ import time
 
 import pytest
 
+from metaflow.decorators import StepDecorator, extract_step_decorator_from_decospec
 from metaflow.exception import MetaflowException
 import metaflow.metaflow_config
 from metaflow.plugins.secrets.secrets_decorator import (
+    SecretsDecorator,
     SecretSpec,
     validate_env_vars_across_secrets,
     validate_env_vars_vs_existing_env,
@@ -169,3 +171,158 @@ def test_validate_env_vars_rejects_mistyped_values(bad_value):
 def test_validate_env_vars_rejects_weird_keys(weird_key):
     with pytest.raises(MetaflowException):
         validate_env_vars({weird_key: "v"})
+
+
+@pytest.mark.parametrize(
+    "attr_val",
+    [
+        False,
+        True,
+        0,
+        1.5,
+        "role-a",
+        "False",
+        "True",
+        "false",
+        "true",
+        "null",
+        "123",
+        "[1]",
+        '{"a": 1}',
+    ],
+)
+def test_decorator_spec_roundtrips_booleans_and_scalars(attr_val):
+    class _TestDeco(StepDecorator):
+        name = "_test_bool_deco"
+        defaults = {"val": None}
+
+    spec = _TestDeco(attributes={"val": attr_val}).make_decorator_spec()
+    _, kwargs = _TestDeco.extract_args_kwargs_from_decorator_spec(spec.split(":", 1)[1])
+    assert kwargs["val"] == attr_val and type(kwargs["val"]) is type(attr_val)
+
+
+@pytest.mark.parametrize(
+    "raw_val, expected",
+    [
+        ("false", False),
+        ("False", False),
+        ("true", True),
+        ("True", True),
+        ('"False"', "False"),
+    ],
+)
+def test_extract_decorator_spec_bool_and_quoted_literals(raw_val, expected):
+    deco, _ = extract_step_decorator_from_decospec(f"secrets:allow_override={raw_val}")
+    assert deco.attributes["allow_override"] == expected
+    assert type(deco.attributes["allow_override"]) is type(expected)
+
+    roundtrip, _ = extract_step_decorator_from_decospec(deco.make_decorator_spec())
+    assert roundtrip.attributes["allow_override"] == expected
+    assert type(roundtrip.attributes["allow_override"]) is type(expected)
+
+
+@pytest.mark.parametrize(
+    "spec, expected_id",
+    [
+        ("card:id=False", "False"),
+        ("card:id=True", "True"),
+        ('card:id="False"', "False"),
+        ('card:id="false"', "false"),
+        ('card:id="123"', "123"),
+    ],
+)
+def test_card_id_string_preserved_across_task_pre_step(
+    mocker, monkeypatch, spec, expected_id
+):
+    from metaflow.plugins.cards.card_decorator import CardDecorator
+
+    deco, _ = extract_step_decorator_from_decospec(spec)
+    serialized = deco.make_decorator_spec()
+    assert f'id=\\"{expected_id}\\"' in serialized
+
+    worker_deco, _ = extract_step_decorator_from_decospec(serialized)
+    assert type(worker_deco.attributes["id"]) is str
+
+    for attr, val in (
+        ("_GLOBAL_CARD_INFO", {}),
+        ("total_decos_on_step", {}),
+        ("_called_once", {}),
+        ("step_counter", 0),
+        ("card_creator", None),
+        ("task_finished_decos", 0),
+        ("_config_values", None),
+        ("_config_file_name", None),
+    ):
+        monkeypatch.setattr(CardDecorator, attr, val)
+
+    collector = mocker.Mock(_add_card=mocker.Mock(return_value={"uuid": "card-1"}))
+    monkeypatch.setattr(
+        "metaflow.plugins.cards.card_decorator.current", mocker.Mock(card=collector)
+    )
+    monkeypatch.setattr(
+        "metaflow.plugins.cards.card_decorator.CardCreator", mocker.Mock()
+    )
+    monkeypatch.setattr(
+        "metaflow.plugins.cards.card_decorator.CardComponentCollector",
+        lambda *a, **kw: collector,
+    )
+
+    flow = mocker.Mock(_get_parameters=lambda: [])
+    logger = mocker.Mock()
+    worker_deco.step_init(
+        flow,
+        None,
+        "start",
+        [worker_deco],
+        mocker.Mock(TYPE="local"),
+        mocker.Mock(TYPE="local", datastore_root="/tmp"),
+        logger,
+    )
+    worker_deco.task_pre_step(
+        "start", None, mocker.Mock(TYPE="local"), "1", "1", flow, None, 0, 0, None, None
+    )
+    assert worker_deco._user_set_card_id == expected_id
+    logger.assert_not_called()
+
+
+def _setup_collision_secret(mocker, monkeypatch, default_secrets_backend):
+    monkeypatch.setenv("EXISTING_KEY", "original")
+    provider = mocker.Mock()
+    provider.get_secret_as_dict.return_value = {"EXISTING_KEY": "secret-val"}
+    mocker.patch(
+        "metaflow.plugins.secrets.secrets_decorator.get_secrets_backend_provider",
+        return_value=provider,
+    )
+
+
+@pytest.mark.parametrize("allow_override", [False, True])
+def test_secrets_decorator_allow_override_roundtrip(
+    mocker, monkeypatch, default_secrets_backend, allow_override
+):
+    _setup_collision_secret(mocker, monkeypatch, default_secrets_backend)
+    spec = SecretsDecorator(
+        attributes={"sources": ["t.1"], "allow_override": allow_override}
+    ).make_decorator_spec()
+    assert f"allow_override={str(allow_override).lower()}" in spec
+
+    worker_deco, _ = extract_step_decorator_from_decospec(spec)
+    assert worker_deco.attributes["allow_override"] is allow_override
+    args = ("start", None, None, "1", "1", None, None, 0, 0, None, None)
+    if allow_override:
+        worker_deco.task_pre_step(*args)
+        assert os.environ["EXISTING_KEY"] == "secret-val"
+    else:
+        with pytest.raises(MetaflowException):
+            worker_deco.task_pre_step(*args)
+        assert os.environ["EXISTING_KEY"] == "original"
+
+
+@pytest.mark.parametrize("bad_val", ["False", "yes", 1])
+def test_secrets_decorator_rejects_non_bool_allow_override(
+    mocker, monkeypatch, default_secrets_backend, bad_val
+):
+    _setup_collision_secret(mocker, monkeypatch, default_secrets_backend)
+    deco = SecretsDecorator(attributes={"sources": ["t.1"], "allow_override": bad_val})
+    with pytest.raises(MetaflowException, match="must be a boolean"):
+        deco.task_pre_step("start", None, None, "1", "1", None, None, 0, 0, None, None)
+    assert os.environ["EXISTING_KEY"] == "original"

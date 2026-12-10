@@ -160,29 +160,50 @@ class Decorator(object):
             self.init()
         self._ran_init = True
 
+    @staticmethod
+    def _parse_spec_value(raw_val):
+        try:
+            return json.loads(raw_val.replace('\\"', '"'))
+        except json.JSONDecodeError:
+            # Prefer ints over floats, otherwise fall back to raw string.
+            for cast in (int, float):
+                try:
+                    return cast(raw_val)
+                except ValueError:
+                    pass
+            return raw_val
+
+    @classmethod
+    def _is_bare_spec_string(cls, val):
+        # Preserve quotes on strings that strip whitespace or parse as non-strings/bools.
+        if val in ("True", "False") or val != val.strip():
+            return False
+        parsed = cls._parse_spec_value(val)
+        return type(parsed) is str and parsed == val
+
     @classmethod
     def extract_args_kwargs_from_decorator_spec(cls, deco_spec):
         if len(deco_spec) == 0:
             return [], {}
 
         attrs = {}
+        defaults = (
+            cls.defaults if isinstance(getattr(cls, "defaults", None), dict) else {}
+        )
         # TODO: Do we really want to allow spaces in the names of attributes?!?
         for a in re.split(r""",(?=[\s\w]+=)""", deco_spec):
             name, val = a.split("=", 1)
-            try:
-                val_parsed = json.loads(val.strip().replace('\\"', '"'))
-            except json.JSONDecodeError:
-                # In this case, we try to convert to either an int or a float or
-                # leave as is. Prefer ints if possible.
-                try:
-                    val_parsed = int(val.strip())
-                except ValueError:
-                    try:
-                        val_parsed = float(val.strip())
-                    except ValueError:
-                        val_parsed = val.strip()
-
-            attrs[name.strip()] = val_parsed
+            attr_name, raw_val = name.strip(), val.strip()
+            val_parsed = cls._parse_spec_value(raw_val)
+            # Only map Python bool literals when the attribute defaults to bool,
+            # keeping string values like --with card:id=False intact.
+            if (
+                isinstance(val_parsed, str)
+                and isinstance(defaults.get(attr_name), bool)
+                and raw_val in ("True", "False")
+            ):
+                val_parsed = raw_val == "True"
+            attrs[attr_name] = val_parsed
 
         return [], attrs
 
@@ -204,7 +225,9 @@ class Decorator(object):
             # escaping but for more complex types (typically dictionaries or lists),
             # we dump using JSON.
             for k, v in attrs.items():
-                if isinstance(v, (int, float, str)):
+                if (isinstance(v, (int, float)) and not isinstance(v, bool)) or (
+                    isinstance(v, str) and self._is_bare_spec_string(v)
+                ):
                     attr_list.append("%s=%s" % (k, str(v)))
                 else:
                     attr_list.append("%s=%s" % (k, json.dumps(v).replace('"', '\\"')))
