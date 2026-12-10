@@ -721,18 +721,16 @@ class ArgoWorkflows(object):
 
         # @trigger decorator
         if self.flow._flow_decorators.get("trigger"):
-            # Parameters are not duplicated, and exist in the flow. Additionally,
-            # convert them to lower case since Metaflow parameters are case
-            # insensitive.
+            # Map lowercased names to canonical Parameter names: Metaflow matches
+            # parameters case-insensitively, while self.parameters and the Argo
+            # template preserve original Parameter casing.
             seen = set()
             # NOTE: We skip config parameters as their values can not be set through event payloads
-            params = set(
-                [
-                    param.name.lower()
-                    for var, param in self.flow._get_parameters()
-                    if not param.IS_CONFIG_PARAMETER
-                ]
-            )
+            params = {
+                param.name.lower(): param.name
+                for var, param in self.flow._get_parameters()
+                if not param.IS_CONFIG_PARAMETER
+            }
             trigger_deco = self.flow._flow_decorators.get("trigger")[0]
             trigger_deco.format_deploytime_value()
             for event in trigger_deco.triggers:
@@ -751,18 +749,19 @@ class ArgoWorkflows(object):
                             "*@trigger* decorator. Only alphanumeric characters and "
                             "underscores(_) are allowed." % (value, event["name"])
                         )
-                    if key.lower() not in params:
+                    norm_key = key.lower()
+                    if norm_key not in params:
                         raise ArgoWorkflowsException(
                             "Parameter *%s* defined in the event mappings for "
                             "*@trigger* decorator not found in the flow." % key
                         )
-                    if key.lower() in seen:
+                    if norm_key in seen:
                         raise ArgoWorkflowsException(
                             "Duplicate entries for parameter *%s* defined in the "
-                            "event mappings for *@trigger* decorator." % key.lower()
+                            "event mappings for *@trigger* decorator." % norm_key
                         )
-                    seen.add(key.lower())
-                    parameters[key.lower()] = value
+                    seen.add(norm_key)
+                    parameters[params[norm_key]] = value
                 event["parameters"] = parameters
                 event["type"] = "event"
             triggers.extend(self.flow._flow_decorators.get("trigger")[0].triggers)
@@ -770,7 +769,7 @@ class ArgoWorkflows(object):
             # Set automatic parameter mapping iff only a single event dependency is
             # specified with no explicit parameter mapping.
             if len(triggers) == 1 and not triggers[0].get("parameters"):
-                triggers[0]["parameters"] = dict(zip(params, params))
+                triggers[0]["parameters"] = {name: name for name in params.values()}
             options = self.flow._flow_decorators.get("trigger")[0].options
 
         # @trigger_on_finish decorator
@@ -4102,6 +4101,8 @@ class ArgoWorkflows(object):
                 "sdk (https://pypi.org/project/kubernetes/) first."
             )
 
+        param_lookup = {k.lower(): v for k, v in self.parameters.items()}
+
         return (
             Sensor()
             .metadata(
@@ -4224,8 +4225,8 @@ class ArgoWorkflows(object):
                                                     (
                                                         '{{- $pv:=(get $.Input.body.payload "%s") -}}{{ if kindIs "string" $pv }}{{- $pv | toRawJson -}}{{- else -}}{{ $pv | toRawJson | toRawJson }}{{- end -}}'
                                                         % v
-                                                        if self.parameters[
-                                                            parameter_name
+                                                        if param_lookup[
+                                                            parameter_name.lower()
                                                         ]["type"]
                                                         == "JSON"
                                                         else '{{- (get $.Input.body.payload "%s" | toRawJson) -}}'
@@ -4236,16 +4237,18 @@ class ArgoWorkflows(object):
                                                 # record the default values for
                                                 # the parameters - there doesn't seem
                                                 # to be any way for us to skip
-                                                value=self.parameters[parameter_name][
-                                                    "value"
-                                                ],
+                                                value=param_lookup[
+                                                    parameter_name.lower()
+                                                ]["value"],
                                             )
                                             .dest(
                                                 # this undocumented (mis?)feature in
                                                 # argo-events allows us to reference
                                                 # parameters by name rather than index
                                                 "spec.arguments.parameters.#(name=%s).value"
-                                                % parameter_name
+                                                % param_lookup[parameter_name.lower()][
+                                                    "name"
+                                                ]
                                             )
                                             for parameter_name, v in event.get(
                                                 "parameters", {}
@@ -4322,7 +4325,7 @@ class ArgoWorkflows(object):
                                     "parameters", {}
                                 ).items()
                                 # only for required parameters
-                                if self.parameters[parameter_name]["is_required"]
+                                if param_lookup[parameter_name.lower()]["is_required"]
                             ]
                             + [
                                 {
