@@ -307,3 +307,15 @@ def test_runner_and_deployer_reject_mismatched_flow_name(tmp_path):
     )
     with pytest.raises(MetaflowException, match="does not match entry point"):
         Runner(str(no_main_file), flow_name="FlowB", pylint=False)
+
+    helper_file = tmp_path / "helper_entry_flows.py"
+    helper_file.write_text(
+        TWO_FLOWS_CELL.rsplit("\n", 2)[0]
+        + "\n\ndef main():\n    FlowB()\n\nif __name__ == '__main__':\n    main()\n"
+    )
+    helper_runner = Runner(str(helper_file), flow_name="FlowB", pylint=False)
+    assert helper_runner.api()._flow_cls.__name__ == "FlowB"
+    helper_deployer = Deployer(str(helper_file), flow_name="FlowB")
+    assert helper_deployer.flow_name == "FlowB"
+    with pytest.raises(MetaflowException, match="does not match entry point"):
+        Runner(str(helper_file), flow_name="FlowA", pylint=False)

@@ -246,6 +246,26 @@ def _is_main_guard(node: ast.stmt) -> bool:
     return False
 
 
+def _collect_reachable_calls(
+    node: ast.AST,
+    functions: Dict[str, ast.AST],
+    candidate_names: set,
+    visited: set,
+    invoked: List[str],
+) -> None:
+    for child in ast.walk(node):
+        if not (isinstance(child, ast.Call) and isinstance(child.func, ast.Name)):
+            continue
+        target = child.func.id
+        if target in candidate_names and target not in invoked:
+            invoked.append(target)
+        elif target in functions and target not in visited:
+            visited.add(target)
+            _collect_reachable_calls(
+                functions[target], functions, candidate_names, visited, invoked
+            )
+
+
 def validate_flow_entrypoint(
     flow_file: str, flow_name: str, candidate_names: Optional[set] = None
 ) -> None:
@@ -261,7 +281,13 @@ def validate_flow_entrypoint(
     with open(flow_file, "r", encoding="utf-8") as f:
         tree = ast.parse(f.read(), filename=flow_file)
 
+    functions = {
+        stmt.name: stmt
+        for stmt in tree.body
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
     invoked = []
+    visited = set()
     for stmt in tree.body:
         if _is_main_guard(stmt):
             search_nodes = stmt.body
@@ -270,14 +296,7 @@ def validate_flow_entrypoint(
         else:
             continue
         for root in search_nodes:
-            for node in ast.walk(root):
-                if (
-                    isinstance(node, ast.Call)
-                    and isinstance(node.func, ast.Name)
-                    and node.func.id in candidate_names
-                    and node.func.id not in invoked
-                ):
-                    invoked.append(node.func.id)
+            _collect_reachable_calls(root, functions, candidate_names, visited, invoked)
 
     if flow_name not in invoked or any(name != flow_name for name in invoked):
         invoked_desc = ", ".join(invoked) if invoked else "none"
