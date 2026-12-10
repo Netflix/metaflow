@@ -148,6 +148,11 @@ class Deployer(metaclass=DeployerMeta):
         self.flow_name = flow_name
         self.top_level_kwargs = kwargs
 
+        if flow_name is not None and os.path.exists(self.flow_file):
+            from metaflow.runner.click_api import validate_flow_entrypoint
+
+            validate_flow_entrypoint(self.flow_file, flow_name)
+
 
 class TriggeredRun(object):
     """

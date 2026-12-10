@@ -14,6 +14,7 @@ else:
     """
     )
 
+import ast
 import functools
 import importlib
 import inspect
@@ -218,9 +219,75 @@ def get_inspect_param_obj(p: Union[click.Argument, click.Option], kind: str):
 loaded_modules = {}
 
 
-def extract_flow_class_from_file(
-    flow_file: str, flow_name: Optional[str] = None
-) -> FlowSpec:
+def _string_literal(node: ast.AST) -> Optional[str]:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    str_cls = getattr(ast, "Str", None)
+    if str_cls is not None and isinstance(node, str_cls):
+        return node.s
+    return None
+
+
+def _is_main_guard(node: ast.stmt) -> bool:
+    if not isinstance(node, ast.If) or not isinstance(node.test, ast.Compare):
+        return False
+    if len(node.test.ops) != 1 or not isinstance(node.test.ops[0], ast.Eq):
+        return False
+    if len(node.test.comparators) != 1:
+        return False
+    left, right = node.test.left, node.test.comparators[0]
+    for name_node, str_node in ((left, right), (right, left)):
+        if (
+            isinstance(name_node, ast.Name)
+            and name_node.id == "__name__"
+            and _string_literal(str_node) == "__main__"
+        ):
+            return True
+    return False
+
+
+def validate_flow_entrypoint(
+    flow_file: str, flow_name: str, candidate_names: Optional[set] = None
+) -> None:
+    """
+    Verify that executing ``flow_file`` as ``__main__`` invokes ``flow_name``
+    rather than silently executing a different ``FlowSpec`` class.
+    """
+    if candidate_names is None:
+        candidate_names = {
+            kls.__name__ for kls in _extract_flow_candidates_from_file(flow_file)
+        }
+
+    with open(flow_file, "r", encoding="utf-8") as f:
+        tree = ast.parse(f.read(), filename=flow_file)
+
+    invoked = []
+    for stmt in tree.body:
+        if _is_main_guard(stmt):
+            search_nodes = stmt.body
+        elif isinstance(stmt, ast.Expr):
+            search_nodes = [stmt]
+        else:
+            continue
+        for root in search_nodes:
+            for node in ast.walk(root):
+                if (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Name)
+                    and node.func.id in candidate_names
+                    and node.func.id not in invoked
+                ):
+                    invoked.append(node.func.id)
+
+    if flow_name not in invoked or any(name != flow_name for name in invoked):
+        invoked_desc = ", ".join(invoked) if invoked else "none"
+        raise MetaflowException(
+            "Selected FlowSpec '%s' does not match entry point of %s "
+            "(executes: %s)" % (flow_name, flow_file, invoked_desc)
+        )
+
+
+def _extract_flow_candidates_from_file(flow_file: str) -> List[FlowSpec]:
     if not os.path.exists(flow_file):
         raise FileNotFoundError("Flow file not present at '%s'" % flow_file)
 
@@ -263,19 +330,7 @@ def extract_flow_class_from_file(
             ):
                 candidates.append(kls)
 
-        if flow_name is not None:
-            for kls in candidates:
-                if kls.__name__ == flow_name:
-                    return kls
-            raise MetaflowException(
-                "No FlowSpec class named '%s' found in %s" % (flow_name, flow_file)
-            )
-
-        if len(candidates) > 1:
-            raise MetaflowException("Multiple FlowSpec classes found in %s" % flow_file)
-        if not candidates:
-            raise MetaflowException("No FlowSpec class found in %s" % flow_file)
-        return candidates[0]
+        return candidates
     finally:
         # Only remove from path if we added it
         if path_was_added:
@@ -284,6 +339,26 @@ def extract_flow_class_from_file(
             except ValueError:
                 # User's code might have removed it already
                 pass
+
+
+def extract_flow_class_from_file(
+    flow_file: str, flow_name: Optional[str] = None
+) -> FlowSpec:
+    candidates = _extract_flow_candidates_from_file(flow_file)
+
+    if flow_name is not None:
+        for kls in candidates:
+            if kls.__name__ == flow_name:
+                return kls
+        raise MetaflowException(
+            "No FlowSpec class named '%s' found in %s" % (flow_name, flow_file)
+        )
+
+    if len(candidates) > 1:
+        raise MetaflowException("Multiple FlowSpec classes found in %s" % flow_file)
+    if not candidates:
+        raise MetaflowException("No FlowSpec class found in %s" % flow_file)
+    return candidates[0]
 
 
 class MetaflowAPI(object):
@@ -316,6 +391,11 @@ class MetaflowAPI(object):
         flow_name: Optional[str] = None,
     ) -> Callable:
         flow_cls = extract_flow_class_from_file(flow_file, flow_name=flow_name)
+        if flow_name is not None:
+            candidate_names = {
+                kls.__name__ for kls in _extract_flow_candidates_from_file(flow_file)
+            }
+            validate_flow_entrypoint(flow_file, flow_name, candidate_names)
 
         with flow_context(flow_cls) as _:
             cli_collection, config_input = config_options_with_config_input(

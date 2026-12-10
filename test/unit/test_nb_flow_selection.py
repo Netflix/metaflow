@@ -4,7 +4,7 @@ from unittest.mock import patch
 
 import pytest
 
-from metaflow import FlowSpec, step
+from metaflow import Deployer, FlowSpec, Runner, step
 from metaflow.exception import MetaflowException
 from metaflow.runner.click_api import extract_flow_class_from_file
 from metaflow.runner.nbdeploy import NBDeployer
@@ -13,7 +13,7 @@ from metaflow.runner.utils import format_flowfile
 
 
 TWO_FLOWS_CELL = """\
-from metaflow import FlowSpec, step
+from metaflow import Deployer, FlowSpec, Runner, step
 
 class FlowA(FlowSpec):
     @step
@@ -37,7 +37,7 @@ NBRunner(FlowB).nbrun()
 """
 
 INHERITED_FLOW_CELL = """\
-from metaflow import FlowSpec, step
+from metaflow import Deployer, FlowSpec, Runner, step
 
 class BaseFlow(FlowSpec):
     @step
@@ -274,3 +274,36 @@ def test_statement_end_lineno_python37_fallback():
     end_b = _statement_end_lineno(wrapped_targets[1], wrapped_body, len(cell_lines))
     assert "NBRunner" not in "\n".join(cell_lines[:end_b])
     assert "class FlowB(FlowSpec):" in "\n".join(cell_lines[:end_b])
+
+
+def test_runner_and_deployer_reject_mismatched_flow_name(tmp_path):
+    class FlowB(FlowSpec):
+        @step
+        def start(self):
+            self.next(self.end)
+
+        @step
+        def end(self):
+            pass
+
+    two_file = tmp_path / "mismatched_flows.py"
+    two_file.write_text(format_flowfile(TWO_FLOWS_CELL, flow=FlowB))
+
+    with pytest.raises(MetaflowException, match="does not match entry point"):
+        Runner(str(two_file), flow_name="FlowA", pylint=False)
+
+    with pytest.raises(MetaflowException, match="does not match entry point"):
+        Deployer(str(two_file), flow_name="FlowA")
+
+    runner = Runner(str(two_file), flow_name="FlowB", pylint=False)
+    assert runner.api()._flow_cls.__name__ == "FlowB"
+
+    deployer = Deployer(str(two_file), flow_name="FlowB")
+    assert deployer.flow_name == "FlowB"
+
+    no_main_file = tmp_path / "no_main_flows.py"
+    no_main_file.write_text(
+        TWO_FLOWS_CELL.rsplit("\n", 2)[0] + "\n",
+    )
+    with pytest.raises(MetaflowException, match="does not match entry point"):
+        Runner(str(no_main_file), flow_name="FlowB", pylint=False)
