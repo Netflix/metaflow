@@ -266,17 +266,19 @@ def _scan_scope(nodes: List[ast.AST]):
 
 def _collect_reachable_calls(
     nodes: List[ast.AST],
-    functions: Dict[str, ast.AST],
+    lexical_scope: Dict[str, Any],
     candidate_names: set,
     visited: set,
     invoked: List[str],
 ) -> None:
     local_funcs, calls = _scan_scope(nodes)
-    scoped = {**functions, **local_funcs}
+    current_scope = dict(lexical_scope)
+    for name, fn in local_funcs.items():
+        current_scope[name] = (fn, current_scope)
     for child in calls:
         if isinstance(child.func, ast.Lambda):
             _collect_reachable_calls(
-                [child.func.body], scoped, candidate_names, visited, invoked
+                [child.func.body], current_scope, candidate_names, visited, invoked
             )
             continue
         if not isinstance(child.func, ast.Name):
@@ -284,12 +286,13 @@ def _collect_reachable_calls(
         target = child.func.id
         if target in candidate_names and target not in invoked:
             invoked.append(target)
-        elif target in scoped and id(scoped[target]) not in visited:
-            func_node = scoped[target]
-            visited.add(id(func_node))
-            _collect_reachable_calls(
-                func_node.body, scoped, candidate_names, visited, invoked
-            )
+        elif target in current_scope:
+            func_node, def_scope = current_scope[target]
+            if id(func_node) not in visited:
+                visited.add(id(func_node))
+                _collect_reachable_calls(
+                    func_node.body, def_scope, candidate_names, visited, invoked
+                )
 
 
 def validate_flow_entrypoint(
@@ -307,11 +310,10 @@ def validate_flow_entrypoint(
     with open(flow_file, "r", encoding="utf-8") as f:
         tree = ast.parse(f.read(), filename=flow_file)
 
-    functions = {
-        stmt.name: stmt
-        for stmt in tree.body
-        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))
-    }
+    top_scope: Dict[str, Any] = {}
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            top_scope[stmt.name] = (stmt, top_scope)
     invoked = []
     visited = set()
     for stmt in tree.body:
@@ -322,7 +324,7 @@ def validate_flow_entrypoint(
         else:
             continue
         _collect_reachable_calls(
-            search_nodes, functions, candidate_names, visited, invoked
+            search_nodes, top_scope, candidate_names, visited, invoked
         )
 
     if flow_name not in invoked or any(name != flow_name for name in invoked):

@@ -340,3 +340,15 @@ def test_runner_and_deployer_reject_mismatched_flow_name(tmp_path):
     local_runner = Runner(str(local_helper_file), flow_name="FlowB", pylint=False)
     assert local_runner.api()._flow_cls.__name__ == "FlowB"
     assert Deployer(str(local_helper_file), flow_name="FlowB").flow_name == "FlowB"
+
+    lexical_file = tmp_path / "lexical_scope_flows.py"
+    lexical_file.write_text(
+        TWO_FLOWS_CELL.rsplit("\n", 2)[0]
+        + "\n\ndef launch():\n    FlowB()\n\n"
+        + "def run_flow():\n    launch()\n\n"
+        + "def main():\n    def launch():\n        FlowA()\n    run_flow()\n\n"
+        + "if __name__ == '__main__':\n    main()\n"
+    )
+    lexical_runner = Runner(str(lexical_file), flow_name="FlowB", pylint=False)
+    assert lexical_runner.api()._flow_cls.__name__ == "FlowB"
+    assert Deployer(str(lexical_file), flow_name="FlowB").flow_name == "FlowB"
