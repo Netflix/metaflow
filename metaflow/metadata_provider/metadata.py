@@ -458,7 +458,8 @@ class MetadataProvider(object):
     def _newest_first(objects):
         """Sort a get_object listing newest first (descending ts_epoch).
 
-        ``objects`` may be None, a list, or a bare dict (local provider, one record).
+        ``objects`` may be None, a list, or a bare dict, which is treated
+        as a single record.
         """
         if isinstance(objects, dict):
             objects = [objects]
@@ -472,10 +473,10 @@ class MetadataProvider(object):
     def iter_objects(cls, obj_type, sub_type, filters, attempt, *args, **kwargs):
         """Iterate over a collection returned by ``get_object``, newest first.
 
-        Providers can override this method to stream records without materializing the
-        complete collection. ``query_filters``, ``page_size`` and ``required_tags`` are
-        optional provider hints; the default implementation supports only unfiltered
-        iteration and ignores ``required_tags``, which callers always re-check.
+        Providers may override this to stream records instead of materializing
+        the whole collection. ``query_filters``, ``page_size`` and
+        ``required_tags`` are optional provider hints; this implementation
+        serves no server-side ``query_filters`` and raises if any are set.
         """
         query_filters = kwargs.pop("query_filters", None)
         page_size = kwargs.pop("page_size", None)

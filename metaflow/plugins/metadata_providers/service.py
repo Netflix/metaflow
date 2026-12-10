@@ -321,10 +321,7 @@ class ServiceMetadataProvider(MetadataProvider):
 
     @classmethod
     def _paginates(cls, sub_type, attempt):
-        """Whether this collection is listed with cursor pagination.
-
-        The endpoint check runs first so it can skip the version ping.
-        """
+        """Whether this collection is listed with cursor pagination."""
         return (
             cls._can_paginate_collection(sub_type, attempt)
             and cls._service_supports_cursor_pagination()
@@ -334,8 +331,8 @@ class ServiceMetadataProvider(MetadataProvider):
     def _overrides_materialized_listing(cls):
         """Whether a subclass overrides get_object reads but not iter_objects.
 
-        Such subclasses (mixins included) predate streaming and expect all
-        listings to go through their override, so they stay materialized.
+        Such subclasses predate streaming and expect every listing to go
+        through their override.
         """
         mro = cls.__mro__
         service_index = mro.index(ServiceMetadataProvider)
@@ -374,7 +371,7 @@ class ServiceMetadataProvider(MetadataProvider):
                 tag_filters.append(str(value))
         tag_filters.extend(str(tag) for tag in required_tags)
         # The service splits _tags:all on commas, so skip tags containing one;
-        # they are still checked client-side.
+        # they stay client-side only.
         tag_filters = [tag for tag in tag_filters if "," not in tag]
         if tag_filters:
             current_tags = query.get("_tags:all")
@@ -438,9 +435,8 @@ class ServiceMetadataProvider(MetadataProvider):
         # Result ordering is implicit: we send no _order query param (none exists
         # yet), so pages arrive in the service's default order, which is
         # newest-first (descending ts_epoch). MetadataProvider.iter_objects
-        # applies the same descending ts_epoch sort for legacy/local providers,
-        # and the unpaginated fallback below sorts too, so ordering stays
-        # consistent regardless of which path served the records.
+        # applies the same sort for legacy/local providers, as does the
+        # unpaginated fallback below.
         while True:
             page_query = cls._listing_query(
                 query_filters, filters, page_size, cursor, required_tags
@@ -487,13 +483,11 @@ class ServiceMetadataProvider(MetadataProvider):
                         "upgrade your service."
                         % cls._MIN_SERVICE_VERSION_WITH_CURSOR_PAGINATION
                     )
-                # No X-Limit means the service ignored _limit/_cursor and
-                # answered with the whole collection, so this response already
-                # is the bulk listing -- reuse it instead of fetching it twice.
-                # The one ambiguous case is a response exactly page_size long:
-                # it could be a _limit-honoring service that omits the header,
-                # so re-fetch without _limit rather than risk treating a
-                # truncated page as complete.
+                # No X-Limit: the service ignored _limit, so this response is
+                # already the whole collection -- except when it is exactly
+                # page_size long, which could be a _limit-honoring service that
+                # omits the header. Re-fetch without _limit rather than risk
+                # treating a truncated page as complete.
                 legacy = records
                 if legacy is not None and len(legacy) == page_size:
                     legacy = cls._legacy_get_collection(
@@ -588,10 +582,8 @@ class ServiceMetadataProvider(MetadataProvider):
     def iter_objects(cls, obj_type, sub_type, filters, attempt, *args, **kwargs):
         """Stream collection listings using cursor pagination when the service supports it.
 
-        Unpaginated collections, and listings on subclasses that override
-        get_object reads, use the get_object-backed base implementation; such
-        subclasses cannot serve ``query_filters`` at all. ``required_tags`` is
-        only sent to the service on the paginated path.
+        Raises if ``query_filters`` is set but the service or provider cannot
+        serve it.
 
         Like the base implementation, this is a generator: argument validation
         and capability errors surface when iteration starts, not at call time.

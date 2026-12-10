@@ -418,14 +418,14 @@ class MetaflowObject(object):
     def _iter_children(self, query_filters=None, required_tags=()):
         """Stream children through the active metadata provider.
 
-        ``required_tags`` is passed to the provider as a hint and always
-        re-checked here.
+        Only children carrying every tag in ``required_tags`` are yielded.
         """
         namespace_filter = {}
         if self._namespace_check and self._current_namespace:
             namespace_filter = {"any_tags": self._current_namespace}
 
-        # Pass only set hints so plain iteration matches get_object's signature.
+        # Omit unset hints so plain iteration passes no kwargs at all, which
+        # keeps iter_objects overrides that lack **kwargs working.
         hints = {"query_filters": query_filters, "required_tags": tuple(required_tags)}
         objects = self._metaflow.metadata.iter_objects(
             self._NAME,
@@ -433,7 +433,7 @@ class MetaflowObject(object):
             namespace_filter,
             self._attempt,
             *self.path_components,
-            **{name: value for name, value in hints.items() if value}
+            **{name: value for name, value in hints.items() if value},
         )
         for obj in objects:
             child = self._child_from_record(obj)
@@ -2608,8 +2608,7 @@ class Flow(MetaflowObject):
         Parameters
         ----------
         tags : str
-            Tags to match. Filtered server-side when supported, and always
-            checked client-side.
+            Tags to match. Only runs carrying all of them are returned.
         _filters : dict, optional
             Internal, unstable. Server-side run filters expressed in the metadata
             service's ``field:operator`` grammar, for example
