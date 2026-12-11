@@ -1,11 +1,14 @@
 """Tests for the card client (`get_cards`)."""
 
+from types import SimpleNamespace
+
 import pytest
 
 from metaflow import Runner
 from metaflow.client import core as client_core
 from metaflow.client.core import get_namespace, namespace
 from metaflow.plugins.cards.card_client import get_cards
+from metaflow.plugins.cards.card_datastore import CardDatastore
 from metaflow.plugins.datastores.local_storage import LocalStorage
 
 CARD_OWNER = "card-owner"
@@ -99,3 +102,34 @@ def test_get_cards_with_task_follows_resumed_origin_across_namespaces(local_clie
 
     assert len(cards) == 1
     assert get_namespace() == "user:%s" % RESUMER
+
+
+@pytest.mark.parametrize(
+    "method_name,suffix",
+    [("_list_card_paths", "html"), ("_list_card_data", "data.json")],
+)
+@pytest.mark.parametrize(
+    "filters,expected_name",
+    [
+        ({"card_type": "default", "card_id": "id_a"}, "default-id_a-aaaa11"),
+        ({"card_hash": "aaaa", "card_id": "id_b"}, "default-id_b-aaaa22"),
+        (
+            {"card_type": "default", "card_hash": "aaaa", "card_id": "id_b"},
+            "default-id_b-aaaa22",
+        ),
+    ],
+)
+def test_card_datastore_combines_type_hash_and_id_filters(
+    method_name, suffix, filters, expected_name
+):
+    entries = [
+        SimpleNamespace(path=f"prefix/{name}.{suffix}", is_file=True)
+        for name in ("default-id_a-aaaa11", "default-id_b-aaaa22", "other-id_a-aaaa33")
+    ]
+    flow_ds = SimpleNamespace(
+        flow_name="TestFlow",
+        _storage_impl=SimpleNamespace(list_content=lambda _: entries),
+    )
+    ds = CardDatastore(flow_ds, pathspec="TestFlow/1/start/2")
+
+    assert getattr(ds, method_name)(**filters) == [f"prefix/{expected_name}.{suffix}"]
