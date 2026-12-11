@@ -109,22 +109,32 @@ def test_get_cards_with_task_follows_resumed_origin_across_namespaces(local_clie
     [("_list_card_paths", "html"), ("_list_card_data", "data.json")],
 )
 @pytest.mark.parametrize(
-    "filters,expected_name",
+    "filters,expected_names",
     [
-        ({"card_type": "default", "card_id": "id_a"}, "default-id_a-aaaa11"),
-        ({"card_hash": "aaaa", "card_id": "id_b"}, "default-id_b-aaaa22"),
+        ({"card_type": "default", "card_id": "id_a"}, ["default-id_a-bbbb11"]),
+        ({"card_type": "default", "card_hash": "aaaa"}, ["default-id_b-aaaa22"]),
         (
-            {"card_type": "default", "card_hash": "aaaa", "card_id": "id_b"},
-            "default-id_b-aaaa22",
+            {"card_hash": "bbbb", "card_id": "id_b"},
+            ["default-id_b-bbbb22", "other-id_b-bbbb33"],
+        ),
+        (
+            {"card_type": "default", "card_hash": "bbbb", "card_id": "id_b"},
+            ["default-id_b-bbbb22"],
         ),
     ],
 )
 def test_card_datastore_combines_type_hash_and_id_filters(
-    method_name, suffix, filters, expected_name
+    method_name, suffix, filters, expected_names
 ):
     entries = [
         SimpleNamespace(path=f"prefix/{name}.{suffix}", is_file=True)
-        for name in ("default-id_a-aaaa11", "default-id_b-aaaa22", "other-id_a-aaaa33")
+        for name in (
+            "default-id_a-bbbb11",
+            "default-id_b-aaaa22",
+            "default-id_b-bbbb22",
+            "other-id_a-aaaa33",
+            "other-id_b-bbbb33",
+        )
     ]
     flow_ds = SimpleNamespace(
         flow_name="TestFlow",
@@ -132,4 +142,6 @@ def test_card_datastore_combines_type_hash_and_id_filters(
     )
     ds = CardDatastore(flow_ds, pathspec="TestFlow/1/start/2")
 
-    assert getattr(ds, method_name)(**filters) == [f"prefix/{expected_name}.{suffix}"]
+    assert getattr(ds, method_name)(**filters) == [
+        f"prefix/{name}.{suffix}" for name in expected_names
+    ]
