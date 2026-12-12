@@ -143,9 +143,8 @@ class GcpSecretManagerSecretsProvider(SecretsProvider):
         )
         client = SecretManagerServiceClient(credentials=credentials)
         response = client.access_secret_version(request={"name": full_secret_name})
-        payload_str = response.payload.data.decode("UTF-8")
         if options.get("json", False):
-            obj = json.loads(payload_str)
+            obj = json.loads(response.payload.data.decode("UTF-8"))
             if type(obj) == dict:
                 for k, v in obj.items():
                     # We try to make it work here - cast to string always
@@ -160,10 +159,9 @@ class GcpSecretManagerSecretsProvider(SecretsProvider):
                 env_var_name = options["env_var_name"]
 
             if options.get("binary", False):
-                _sanitize_and_add_entry_to_result(
-                    env_var_name, base64.b64encode(response.payload.data)
-                )
+                val = base64.b64encode(response.payload.data).decode()
             else:
-                _sanitize_and_add_entry_to_result(env_var_name, payload_str)
+                val = response.payload.data.decode("UTF-8")
+            _sanitize_and_add_entry_to_result(env_var_name, val)
 
         return result

@@ -1,10 +1,14 @@
+import base64
 import os
+import sys
 import time
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
 from metaflow.exception import MetaflowException
 import metaflow.metaflow_config
+from metaflow.plugins.gcp import gcp_secret_manager_secrets_provider as gcp_secrets
 from metaflow.plugins.secrets.secrets_decorator import (
     SecretSpec,
     validate_env_vars_across_secrets,
@@ -169,3 +173,82 @@ def test_validate_env_vars_rejects_mistyped_values(bad_value):
 def test_validate_env_vars_rejects_weird_keys(weird_key):
     with pytest.raises(MetaflowException):
         validate_env_vars({weird_key: "v"})
+
+
+def _mock_gcp_secret_payload(monkeypatch, payload_bytes):
+    class FakeClient:
+        def __init__(self, credentials=None):
+            pass
+
+        def access_secret_version(self, request):
+            return SimpleNamespace(payload=SimpleNamespace(data=payload_bytes))
+
+    svc_mod = ModuleType(
+        "google.cloud.secretmanager_v1.services.secret_manager_service"
+    )
+    svc_mod.SecretManagerServiceClient = FakeClient
+    transports_mod = ModuleType(
+        "google.cloud.secretmanager_v1.services.secret_manager_service.transports"
+    )
+    transports_mod.SecretManagerServiceTransport = SimpleNamespace(
+        AUTH_SCOPES=["scope"]
+    )
+    for mod_name, mod in (
+        ("google", ModuleType("google")),
+        ("google.cloud", ModuleType("google.cloud")),
+        (
+            "google.cloud.secretmanager_v1",
+            ModuleType("google.cloud.secretmanager_v1"),
+        ),
+        (
+            "google.cloud.secretmanager_v1.services",
+            ModuleType("google.cloud.secretmanager_v1.services"),
+        ),
+        (svc_mod.__name__, svc_mod),
+        (transports_mod.__name__, transports_mod),
+    ):
+        monkeypatch.setitem(sys.modules, mod_name, mod)
+    monkeypatch.setattr(gcp_secrets, "get_credentials", lambda scopes: (None, None))
+
+
+@pytest.mark.parametrize(
+    "payload,options,expected",
+    [
+        (
+            b"\xff\xfe\x00\x01",
+            {"binary": True},
+            {"my_secret": base64.b64encode(b"\xff\xfe\x00\x01").decode()},
+        ),
+        (
+            b"plain-secret",
+            {},
+            {"my_secret": "plain-secret"},
+        ),
+        (
+            b'{"db-pass": 123}',
+            {"json": True},
+            {"db_pass": "123"},
+        ),
+    ],
+    ids=["binary_non_utf8", "utf8_string", "json_object"],
+)
+def test_gcp_secret_manager_decodes_payload_by_mode(
+    monkeypatch, payload, options, expected
+):
+    _mock_gcp_secret_payload(monkeypatch, payload)
+    provider = gcp_secrets.GcpSecretManagerSecretsProvider()
+
+    result = provider.get_secret_as_dict(
+        "projects/123456/secrets/my-secret/versions/latest", options=options
+    )
+
+    assert result == expected
+    validate_env_vars(result)
+
+
+def test_gcp_secret_manager_rejects_non_utf8_without_binary_option(monkeypatch):
+    _mock_gcp_secret_payload(monkeypatch, b"\xff\xfe\x00\x01")
+    provider = gcp_secrets.GcpSecretManagerSecretsProvider()
+
+    with pytest.raises(UnicodeDecodeError):
+        provider.get_secret_as_dict("projects/123456/secrets/my-secret/versions/latest")
