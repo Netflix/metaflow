@@ -248,32 +248,60 @@ class DAGNode(object):
                 for item in _extract_target_attrs(target.value):
                     yield item
 
+        def _is_attr_error_type(expr):
+            if isinstance(expr, ast.Name):
+                return expr.id in ("AttributeError", "Exception", "BaseException")
+            if isinstance(expr, ast.Attribute):
+                return (
+                    isinstance(expr.value, ast.Name)
+                    and expr.value.id == "builtins"
+                    and expr.attr in ("AttributeError", "Exception", "BaseException")
+                )
+            if isinstance(expr, ast.Tuple):
+                return any(_is_attr_error_type(elt) for elt in expr.elts)
+            return False
+
         def _catches_attr_error(handler):
             if handler.type is None:
                 return True
-            if isinstance(handler.type, ast.Name):
-                return handler.type.id in (
-                    "AttributeError",
-                    "Exception",
-                    "BaseException",
-                )
-            if isinstance(handler.type, ast.Tuple):
-                return any(
-                    isinstance(elt, ast.Name)
-                    and elt.id in ("AttributeError", "Exception", "BaseException")
-                    for elt in handler.type.elts
-                )
+            return _is_attr_error_type(handler.type)
+
+        def _binds_name(target, name):
+            if isinstance(target, ast.Name):
+                return target.id == name
+            if isinstance(target, (ast.Tuple, ast.List)):
+                return any(_binds_name(elt, name) for elt in target.elts)
+            if isinstance(target, ast.Starred):
+                return _binds_name(target.value, name)
             return False
 
         try_types = (ast.Try, ast.TryStar) if hasattr(ast, "TryStar") else (ast.Try,)
+        comp_types = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
         assigned = {}
 
         def _record(target):
             for attr, line_no in _extract_target_attrs(target):
                 assigned.setdefault(attr, line_no)
 
-        def _visit(node, guarded=False):
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        def _visit(node, guarded=False, shadowed=False):
+            if shadowed or isinstance(
+                node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+            ):
+                return
+            if isinstance(node, comp_types):
+                comp_shadowed = False
+                for gen in node.generators:
+                    _visit(gen.iter, guarded, shadowed=comp_shadowed)
+                    if not comp_shadowed and not guarded:
+                        _record(gen.target)
+                    if _binds_name(gen.target, self_name):
+                        comp_shadowed = True
+                    for cond in gen.ifs:
+                        _visit(cond, guarded, shadowed=comp_shadowed)
+                for field_name in ("elt", "key", "value"):
+                    sub = getattr(node, field_name, None)
+                    if sub is not None:
+                        _visit(sub, guarded, shadowed=comp_shadowed)
                 return
             if isinstance(node, try_types):
                 body_guarded = guarded or any(

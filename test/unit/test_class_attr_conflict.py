@@ -264,6 +264,8 @@ def test_valid_reads_and_non_conflicting_assignments_pass():
 
 
 def test_try_except_attribute_error_is_allowed():
+    import builtins  # noqa: F401
+
     class RuntimeCheckFlow(FlowSpec):
         myval = 1
         alpha = Parameter("alpha", default=2)
@@ -275,8 +277,12 @@ def test_try_except_attribute_error_is_allowed():
             except AttributeError:
                 pass
             try:
+                self.myval = 5
+            except builtins.AttributeError:
+                pass
+            try:
                 self.alpha = 6
-            except (TypeError, AttributeError):
+            except (TypeError, builtins.AttributeError):
                 pass
             self.next(self.end)
 
@@ -285,6 +291,46 @@ def test_try_except_attribute_error_is_allowed():
             pass
 
     linter.run_checks(RuntimeCheckFlow._graph)
+
+
+def test_comprehension_target_assignment_is_flagged():
+    class ComprehensionConflictFlow(FlowSpec):
+        myval = 1
+
+        @step
+        def start(self):
+            _ = [self.myval for self.myval in [1, 2]]
+            self.next(self.end)
+
+        @step
+        def end(self):
+            pass
+
+    with pytest.raises(LintWarn) as exc_info:
+        linter.run_checks(ComprehensionConflictFlow._graph)
+
+    assert "self.myval" in str(exc_info.value)
+
+
+def test_comprehension_shadowing_self_is_allowed():
+    class _Holder:
+        myval = 0
+
+    class ComprehensionShadowFlow(FlowSpec):
+        myval = 1
+
+        @step
+        def start(self):
+            objs = [_Holder()]
+            _ = [self.myval for self in objs for self.myval in [1, 2]]
+            _ = [[y for self.myval in [1] for y in [2]] for self in objs]
+            self.next(self.end)
+
+        @step
+        def end(self):
+            pass
+
+    linter.run_checks(ComprehensionShadowFlow._graph)
 
 
 # ---------------------------------------------------------------------------
