@@ -3,6 +3,7 @@ import ast
 import re
 
 from itertools import chain
+from types import FunctionType, MethodType
 
 
 from .util import to_pod
@@ -154,6 +155,7 @@ class DAGNode(object):
         self.foreach_param = None
         self.num_parallel = 0
         self.parallel_foreach = False
+        self.assigned_attrs = {}
         if func_ast is not None:
             self._parse(func_ast, lineno)
 
@@ -218,8 +220,102 @@ class DAGNode(object):
 
         return switch_cases if switch_cases else None
 
+    def _collect_self_assignments(self, func_ast, base_lineno):
+        """Return a mapping of ``self.<attr>`` names assigned in *func_ast* to
+        the first source line number where each assignment occurs.
+
+        Nested functions and classes are skipped because their ``self`` refers
+        to a different scope, and statements inside a ``try`` block whose
+        ``except`` handlers catch ``AttributeError`` are skipped so explicit
+        runtime mutability checks are not rejected statically.
+        """
+        pos_args = list(getattr(func_ast.args, "posonlyargs", ())) + list(
+            func_ast.args.args
+        )
+        if not pos_args:
+            return {}
+        self_name = pos_args[0].arg
+
+        def _extract_target_attrs(target):
+            if isinstance(target, ast.Attribute):
+                if isinstance(target.value, ast.Name) and target.value.id == self_name:
+                    yield target.attr, base_lineno + target.lineno - 1
+            elif isinstance(target, (ast.Tuple, ast.List)):
+                for elt in target.elts:
+                    for item in _extract_target_attrs(elt):
+                        yield item
+            elif isinstance(target, ast.Starred):
+                for item in _extract_target_attrs(target.value):
+                    yield item
+
+        def _catches_attr_error(handler):
+            if handler.type is None:
+                return True
+            if isinstance(handler.type, ast.Name):
+                return handler.type.id in (
+                    "AttributeError",
+                    "Exception",
+                    "BaseException",
+                )
+            if isinstance(handler.type, ast.Tuple):
+                return any(
+                    isinstance(elt, ast.Name)
+                    and elt.id in ("AttributeError", "Exception", "BaseException")
+                    for elt in handler.type.elts
+                )
+            return False
+
+        try_types = (ast.Try, ast.TryStar) if hasattr(ast, "TryStar") else (ast.Try,)
+        assigned = {}
+
+        def _record(target):
+            for attr, line_no in _extract_target_attrs(target):
+                assigned.setdefault(attr, line_no)
+
+        def _visit(node, guarded=False):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                return
+            if isinstance(node, try_types):
+                body_guarded = guarded or any(
+                    _catches_attr_error(h) for h in node.handlers
+                )
+                for stmt in node.body:
+                    _visit(stmt, body_guarded)
+                for h in node.handlers:
+                    for stmt in h.body:
+                        _visit(stmt, guarded)
+                for stmt in node.orelse:
+                    _visit(stmt, guarded)
+                for stmt in node.finalbody:
+                    _visit(stmt, guarded)
+                return
+            if not guarded:
+                if isinstance(node, ast.Assign):
+                    for target in node.targets:
+                        _record(target)
+                elif isinstance(node, ast.AugAssign):
+                    _record(node.target)
+                elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                    _record(node.target)
+                elif isinstance(node, (ast.For, ast.AsyncFor)):
+                    _record(node.target)
+                elif isinstance(node, (ast.With, ast.AsyncWith)):
+                    for item in node.items:
+                        if item.optional_vars is not None:
+                            _record(item.optional_vars)
+                elif isinstance(node, ast.Delete):
+                    for target in node.targets:
+                        _record(target)
+            for child in ast.iter_child_nodes(node):
+                _visit(child, guarded)
+
+        for stmt in func_ast.body:
+            _visit(stmt, guarded=False)
+        return assigned
+
     def _parse(self, func_ast, lineno):
         self.num_args = len(func_ast.args.args)
+        self.assigned_attrs = self._collect_self_assignments(func_ast, lineno)
         tail = func_ast.body[-1]
 
         # Note: type assignment for start/end steps is handled by
@@ -333,6 +429,7 @@ class DAGNode(object):
 class FlowGraph(object):
     def __init__(self, flow):
         self.name = flow.__name__
+        self.class_attrs, self.parameters = self._collect_class_attrs(flow)
         self.nodes = self._create_nodes(flow)
         self.doc = deindent_docstring(flow.__doc__)
         # nodes sorted in topological order.
@@ -340,6 +437,27 @@ class FlowGraph(object):
         self._identify_start_end()
         self._traverse_graph()
         self._postprocess()
+
+    def _collect_class_attrs(self, flow):
+        """Return ``(class_attrs, parameters)`` defined on the flow class."""
+        non_params = getattr(flow, "_NON_PARAMETERS", set())
+        param_names = set()
+        if hasattr(flow, "_get_parameters"):
+            for var, _ in flow._get_parameters():
+                param_names.add(var)
+
+        class_attrs = set()
+        for var in dir(flow):
+            if var[0] == "_" or var in non_params or var in param_names:
+                continue
+            try:
+                val = getattr(flow, var)
+            except Exception:
+                continue
+            if isinstance(val, (MethodType, FunctionType, property, type)):
+                continue
+            class_attrs.add(var)
+        return class_attrs, param_names
 
     def _identify_start_end(self):
         """

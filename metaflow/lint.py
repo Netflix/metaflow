@@ -57,6 +57,38 @@ def check_reserved_words(graph):
 
 @linter.ensure_fundamentals
 @linter.check
+def check_class_attr_conflicts(graph):
+    """Ensure steps do not assign to class-level attributes or Parameters."""
+    class_attrs = getattr(graph, "class_attrs", set())
+    parameters = getattr(graph, "parameters", set())
+    if not class_attrs and not parameters:
+        return
+    for node in graph:
+        assigned = getattr(node, "assigned_attrs", None) or {}
+        for attr, line_no in assigned.items():
+            if attr in parameters:
+                raise LintWarn(
+                    "Step *{step}* assigns to *self.{attr}*, which is defined as a "
+                    "Parameter on the flow. Parameters are read-only; assign to a "
+                    "different artifact name.".format(step=node.name, attr=attr),
+                    line_no,
+                    node.source_file,
+                )
+            if attr in class_attrs:
+                raise LintWarn(
+                    "Step *{step}* assigns to *self.{attr}*, which is defined as a "
+                    "class-level attribute on the flow. Class-level attributes are "
+                    "read-only across steps; assign to a different artifact name "
+                    "or remove the class-level attribute.".format(
+                        step=node.name, attr=attr
+                    ),
+                    line_no,
+                    node.source_file,
+                )
+
+
+@linter.ensure_fundamentals
+@linter.check
 def check_basic_steps(graph):
     if graph.start_step is None:
         annotated = [name for name, node in graph.nodes.items() if node.is_start_step]

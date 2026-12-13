@@ -191,19 +191,24 @@ class MetaflowTask(object):
     def _init_parameters(self, parameter_ds, passdown=True):
         cls = self.flow.__class__
 
-        def _set_cls_var(_, __):
-            raise AttributeError(
-                "Flow level attributes and Parameters are not modifiable"
-            )
+        def _make_set_cls_var(name):
+            def _set_cls_var(_, __):
+                raise AttributeError(
+                    "Flow level attributes and Parameters are not modifiable "
+                    "(cannot assign to 'self.%s')" % name
+                )
+
+            return _set_cls_var
 
         def set_as_parameter(name, value):
+            fset = _make_set_cls_var(name)
             if callable(value):
-                setattr(cls, name, property(fget=value, fset=_set_cls_var))
+                setattr(cls, name, property(fget=value, fset=fset))
             else:
                 setattr(
                     cls,
                     name,
-                    property(fget=lambda _, val=value: val, fset=_set_cls_var),
+                    property(fget=lambda _, val=value: val, fset=fset),
                 )
 
         # overwrite Parameters in the flow object
