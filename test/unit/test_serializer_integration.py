@@ -457,6 +457,59 @@ def test_pickle_serializer_raises_unpicklable_with_artifact_name(task_datastore)
     assert "bad_one" not in task_datastore._info
 
 
+def test_save_artifacts_persists_picklable_artifacts_around_unpicklable(
+    task_datastore,
+):
+    """Issue #1187: failing to serialize one artifact must not prevent
+    earlier or later picklable artifacts from being serialized and recorded."""
+    import threading
+
+    from metaflow.datastore.exceptions import UnpicklableArtifactException
+
+    unpicklable = threading.Lock()
+    artifacts = [
+        ("before_good", {"count": 1}),
+        ("bad_one", unpicklable),
+        ("after_good", [2, 3]),
+    ]
+
+    with pytest.raises(UnpicklableArtifactException, match='named "bad_one"'):
+        task_datastore.save_artifacts(iter(artifacts))
+
+    assert "bad_one" not in task_datastore._info
+    assert "bad_one" not in task_datastore._objects
+    assert "before_good" in task_datastore._objects
+    assert "after_good" in task_datastore._objects
+
+    loaded = dict(task_datastore.load_artifacts(["before_good", "after_good"]))
+    assert loaded == {"before_good": {"count": 1}, "after_good": [2, 3]}
+
+
+def test_save_artifacts_multiple_failures_raises_first_and_warns(task_datastore):
+    """When multiple artifacts fail serialization, the first error is raised,
+    subsequent failures emit a warning, and valid artifacts are still saved."""
+    import threading
+
+    from metaflow.datastore.exceptions import UnpicklableArtifactException
+
+    lock1 = threading.Lock()
+    lock2 = threading.Lock()
+    artifacts = [
+        ("bad_first", lock1),
+        ("good_middle", "ok"),
+        ("bad_second", lock2),
+    ]
+
+    with pytest.warns(RuntimeWarning, match="bad_second"):
+        with pytest.raises(UnpicklableArtifactException, match='named "bad_first"'):
+            task_datastore.save_artifacts(iter(artifacts))
+
+    assert "good_middle" in task_datastore._objects
+    assert "bad_first" not in task_datastore._objects
+    assert "bad_second" not in task_datastore._objects
+    assert dict(task_datastore.load_artifacts(["good_middle"])) == {"good_middle": "ok"}
+
+
 def test_extension_metaflow_exception_passes_through(task_datastore):
     """An extension serializer raising a ``MetaflowException`` subclass must
     propagate as-is — wrapping it in ``DataException`` would obscure the

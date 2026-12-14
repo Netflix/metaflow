@@ -374,6 +374,102 @@ class TaskDataStore(object):
         # Save blobs to local datastore in transfer mode
         self._ca_store.save_blobs(transfer_blobs, is_transfer=True)
 
+    def _serialize_artifact(self, name, obj):
+        """
+        Serialize a single artifact and validate its blob/metadata shape.
+
+        Returns `(blob_bytes, info_dict)` on success or raises the appropriate
+        exception (`UnpicklableArtifactException`, `MetaflowException`, or
+        `DataException`).
+        """
+        # Find the first serializer that can handle this object
+        serializer = None
+        for s in self._serializers:
+            try:
+                if s.can_serialize(obj):
+                    serializer = s
+                    break
+            except Exception as e:
+                _record_dispatch_error(s, e)
+                continue
+        if serializer is None:
+            raise DataException(
+                "No serializer claimed artifact '%s' (type: %s). "
+                "The PickleSerializer fallback normally handles all "
+                "objects — check that it is installed and enabled."
+                % (name, type(obj).__name__)
+            )
+
+        try:
+            blobs, metadata = serializer.serialize(
+                obj, format=SerializationFormat.STORAGE
+            )
+        except UnpicklableArtifactException as e:
+            # ``PickleSerializer`` raises this from inside
+            # ``serialize()`` when ``pickle.dumps`` rejects the object;
+            # it doesn't know the artifact name so we re-raise with
+            # the name attached for the historical message.
+            raise UnpicklableArtifactException(name) from e
+        except MetaflowException:
+            # Any framework-level exception (e.g. an extension
+            # serializer surfacing an IOType validation error) is
+            # already user-facing — let it propagate unchanged so its
+            # original headline and message reach the user.
+            raise
+        except Exception as e:
+            # Everything else (``ValueError``, ``OSError``,
+            # ``RuntimeError``, ...) gets wrapped so the top frame
+            # of the traceback names the failing serializer and
+            # artifact instead of dropping the user into the
+            # serializer's internals.
+            raise DataException(
+                "Serializer %s failed on artifact '%s': %s: %s"
+                % (serializer.__name__, name, type(e).__name__, e)
+            ) from e
+
+        # Validate the blob shape BEFORE recording anything in
+        # ``_info`` — a failure here must not leave ``_info[name]``
+        # populated for an artifact we refused to persist.
+        if not blobs:
+            raise DataException(
+                "Serializer %s returned no blobs for artifact '%s'"
+                % (serializer.__name__, name)
+            )
+        if len(blobs) > 1:
+            # The datastore currently stores a single blob per
+            # artifact. Silently dropping blobs[1:] would corrupt
+            # multi-blob IOType extensions (e.g. chunked tensors) on
+            # load. Fail loudly until multi-blob support lands.
+            raise DataException(
+                "Serializer %s returned %d blobs for artifact '%s'; "
+                "only single-blob serializers are supported at this "
+                "time. If you have a need for multi blob serializers, "
+                "please reach out to the Metaflow team."
+                % (serializer.__name__, len(blobs), name)
+            )
+
+        # Auto-inject ``source`` into serializer_info so the
+        # "no deserializer claimed artifact" load error can point at
+        # the extension to install. Authors who set their own
+        # ``source`` in the returned ``serializer_info`` are not
+        # overridden. Copy the dict so we don't mutate the
+        # serializer's returned value across calls.
+        merged_info = dict(metadata.serializer_info) if metadata.serializer_info else {}
+        if "source" not in merged_info:
+            auto_source = SerializerStore.get_source_for(serializer)
+            if auto_source:
+                merged_info["source"] = auto_source
+
+        info = {
+            "size": metadata.size,
+            "type": metadata.obj_type,
+            "encoding": metadata.encoding,
+        }
+        if merged_info:
+            info["serializer_info"] = merged_info
+
+        return blobs[0].value, info
+
     @only_if_not_done
     @require_mode("w")
     def save_artifacts(self, artifacts_iter, len_hint=0):
@@ -396,104 +492,37 @@ class TaskDataStore(object):
             Estimated number of items in artifacts_iter
         """
         artifact_names = []
+        serialize_errors = []
 
         def serialize_iter():
             for name, obj in artifacts_iter:
-                # Find the first serializer that can handle this object
-                serializer = None
-                for s in self._serializers:
-                    try:
-                        if s.can_serialize(obj):
-                            serializer = s
-                            break
-                    except Exception as e:
-                        _record_dispatch_error(s, e)
-                        continue
-                if serializer is None:
-                    raise DataException(
-                        "No serializer claimed artifact '%s' (type: %s). "
-                        "The PickleSerializer fallback normally handles all "
-                        "objects — check that it is installed and enabled."
-                        % (name, type(obj).__name__)
-                    )
-
                 try:
-                    blobs, metadata = serializer.serialize(
-                        obj, format=SerializationFormat.STORAGE
-                    )
-                except UnpicklableArtifactException as e:
-                    # ``PickleSerializer`` raises this from inside
-                    # ``serialize()`` when ``pickle.dumps`` rejects the object;
-                    # it doesn't know the artifact name so we re-raise with
-                    # the name attached for the historical message.
-                    raise UnpicklableArtifactException(name) from e
-                except MetaflowException:
-                    # Any framework-level exception (e.g. an extension
-                    # serializer surfacing an IOType validation error) is
-                    # already user-facing — let it propagate unchanged so its
-                    # original headline and message reach the user.
-                    raise
+                    blob, info = self._serialize_artifact(name, obj)
                 except Exception as e:
-                    # Everything else (``ValueError``, ``OSError``,
-                    # ``RuntimeError``, ...) gets wrapped so the top frame
-                    # of the traceback names the failing serializer and
-                    # artifact instead of dropping the user into the
-                    # serializer's internals.
-                    raise DataException(
-                        "Serializer %s failed on artifact '%s': %s: %s"
-                        % (serializer.__name__, name, type(e).__name__, e)
-                    ) from e
+                    serialize_errors.append((name, e))
+                    continue
 
-                # Validate the blob shape BEFORE recording anything in
-                # ``_info`` — a failure here must not leave ``_info[name]``
-                # populated for an artifact we refused to persist.
-                if not blobs:
-                    raise DataException(
-                        "Serializer %s returned no blobs for artifact '%s'"
-                        % (serializer.__name__, name)
-                    )
-                if len(blobs) > 1:
-                    # The datastore currently stores a single blob per
-                    # artifact. Silently dropping blobs[1:] would corrupt
-                    # multi-blob IOType extensions (e.g. chunked tensors) on
-                    # load. Fail loudly until multi-blob support lands.
-                    raise DataException(
-                        "Serializer %s returned %d blobs for artifact '%s'; "
-                        "only single-blob serializers are supported at this "
-                        "time. If you have a need for multi blob serializers, "
-                        "please reach out to the Metaflow team."
-                        % (serializer.__name__, len(blobs), name)
-                    )
-
-                # Auto-inject ``source`` into serializer_info so the
-                # "no deserializer claimed artifact" load error can point at
-                # the extension to install. Authors who set their own
-                # ``source`` in the returned ``serializer_info`` are not
-                # overridden. Copy the dict so we don't mutate the
-                # serializer's returned value across calls.
-                merged_info = (
-                    dict(metadata.serializer_info) if metadata.serializer_info else {}
-                )
-                if "source" not in merged_info:
-                    auto_source = SerializerStore.get_source_for(serializer)
-                    if auto_source:
-                        merged_info["source"] = auto_source
-
-                self._info[name] = {
-                    "size": metadata.size,
-                    "type": metadata.obj_type,
-                    "encoding": metadata.encoding,
-                }
-                if merged_info:
-                    self._info[name]["serializer_info"] = merged_info
-
+                self._info[name] = info
                 artifact_names.append(name)
-                yield blobs[0].value
+                yield blob
 
         # Use the content-addressed store to store all artifacts
         save_result = self._ca_store.save_blobs(serialize_iter(), len_hint=len_hint)
         for name, result in zip(artifact_names, save_result):
             self._objects[name] = result.key
+
+        if serialize_errors:
+            if len(serialize_errors) > 1:
+                import warnings
+
+                for extra_name, extra_err in serialize_errors[1:]:
+                    warnings.warn(
+                        "Additional artifact '%s' also failed to serialize: %s: %s"
+                        % (extra_name, type(extra_err).__name__, extra_err),
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
+            raise serialize_errors[0][1]
 
     @require_mode(None)
     def load_artifacts(self, names):

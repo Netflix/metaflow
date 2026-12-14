@@ -997,12 +997,30 @@ class MetaflowTask(object):
                         name="end",
                         payload={**task_payload, "msg": "Task ended"},
                     )
+                persist_ex = None
                 try:
                     # persisting might fail due to unpicklable artifacts.
                     output.persist(self.flow)
                 except Exception as ex:
+                    persist_ex = ex
                     self.flow._task_ok = False
-                    raise ex
+                    self.flow._success = False
+                    if self.flow._exception is None:
+                        self.flow._exception = MetaflowExceptionWrapper(ex)
+                    try:
+                        # Update status artifacts in case persist() already
+                        # serialized _task_ok=True before failing on another
+                        # artifact, so done() records accurate task status.
+                        output.save_artifacts(
+                            [
+                                ("_task_ok", self.flow._task_ok),
+                                ("_success", self.flow._success),
+                                ("_exception", self.flow._exception),
+                            ],
+                            len_hint=3,
+                        )
+                    except Exception:
+                        pass
                 finally:
                     # The attempt_ok metadata is used to determine task status so it is important
                     # we ensure that it is written even in case of preceding failures.
@@ -1024,11 +1042,15 @@ class MetaflowTask(object):
                         ],
                     )
 
-                output.save_metadata({"task_end": {}})
-                from_start("MetaflowTask: output persisted")
-                # this writes a success marker indicating that the
-                # "transaction" is done
-                output.done()
+                try:
+                    output.save_metadata({"task_end": {}})
+                    from_start("MetaflowTask: output persisted")
+                    # this writes a success marker indicating that the
+                    # "transaction" is done
+                    output.done()
+                except Exception:
+                    if persist_ex is None:
+                        raise
 
                 # final decorator hook: The task results are now
                 # queryable through the client API / datastore
@@ -1058,3 +1080,5 @@ class MetaflowTask(object):
                     payload={**task_payload, "msg": str(duration)},
                 )
                 from_start("MetaflowTask: task run completed")
+                if persist_ex is not None:
+                    raise persist_ex
