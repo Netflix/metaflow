@@ -737,7 +737,7 @@ class MetaflowPackage(object):
 
     def _make(self):
         backend = self._backend()
-        with backend.create() as archive:
+        with backend as archive:
             # Package the environment
             for path_or_bytes, arcname in self._mfcontent.contents():
                 if isinstance(path_or_bytes, str):
