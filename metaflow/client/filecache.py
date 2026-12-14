@@ -269,9 +269,10 @@ class FileCache(object):
         # Now write out the file
         try:
             tmpfile.write(value)
-            tmpfile.flush()
+            tmpfile.close()
             os.rename(tmpfile.name, path)
         except:  # noqa E722
+            tmpfile.close()
             os.unlink(tmpfile.name)
             raise
         size = os.path.getsize(path)
@@ -303,11 +304,19 @@ class FileCache(object):
                         continue
                     for obj in os.listdir(root):
                         sha, ext = os.path.splitext(obj)
-                        if ext in ["cached", "blob"]:
+                        if ext in [".cached", ".blob"]:
                             path = os.path.join(root, obj)
-                            objects.insert(
-                                0, (os.path.getctime(path), os.path.getsize(path), path)
-                            )
+                            try:
+                                objects.append(
+                                    (
+                                        os.path.getctime(path),
+                                        os.path.getsize(path),
+                                        path,
+                                    )
+                                )
+                            except OSError:
+                                # File may have been concurrently garbage collected.
+                                pass
 
         self._total = sum(size for _, size, _ in objects)
         self._objects = sorted(objects, reverse=False)
