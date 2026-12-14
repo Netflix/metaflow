@@ -3,6 +3,7 @@ import tempfile
 from typing import Dict, Optional
 
 from metaflow import Runner
+from metaflow.runner.click_api import register_flow_selection, unregister_flow_selection
 from metaflow.runner.utils import get_current_cell, format_flowfile
 
 
@@ -96,19 +97,26 @@ class NBRunner(object):
             delete=False,
         )
 
-        self.tmp_flow_file.write(format_flowfile(self.cell))
+        self.tmp_flow_file.write(format_flowfile(self.cell, flow=self.flow))
         self.tmp_flow_file.flush()
         self.tmp_flow_file.close()
 
-        self.runner = Runner(
-            flow_file=self.tmp_flow_file.name,
-            show_output=self.show_output,
-            profile=profile,
-            env=self.env_vars,
-            cwd=self.base_dir,
-            file_read_timeout=self.file_read_timeout,
-            **kwargs,
-        )
+        register_flow_selection(self.tmp_flow_file.name, self.flow.__name__)
+        try:
+            self.runner = Runner(
+                flow_file=self.tmp_flow_file.name,
+                show_output=self.show_output,
+                profile=profile,
+                env=self.env_vars,
+                cwd=self.base_dir,
+                file_read_timeout=self.file_read_timeout,
+                **kwargs,
+            )
+        except Exception:
+            unregister_flow_selection(self.tmp_flow_file.name)
+            if os.path.exists(self.tmp_flow_file.name):
+                os.remove(self.tmp_flow_file.name)
+            raise
 
     def nbrun(self, **kwargs):
         """
@@ -221,5 +229,7 @@ class NBRunner(object):
         Call this method after using `async_run` or `async_resume`. You don't
         have to call this after `nbrun` or `nbresume`.
         """
-        os.remove(self.tmp_flow_file.name)
+        unregister_flow_selection(self.tmp_flow_file.name)
+        if os.path.exists(self.tmp_flow_file.name):
+            os.remove(self.tmp_flow_file.name)
         self.runner.cleanup()

@@ -217,6 +217,20 @@ def get_inspect_param_obj(p: Union[click.Argument, click.Option], kind: str):
 # Cache to store already loaded modules
 loaded_modules = {}
 
+# Flow names registered by NBRunner/NBDeployer for their generated temporary files
+_selected_flow_names: Dict[str, str] = {}
+
+
+def register_flow_selection(flow_file: str, flow_name: str) -> None:
+    stale = [path for path in _selected_flow_names if not os.path.exists(path)]
+    for path in stale:
+        _selected_flow_names.pop(path, None)
+    _selected_flow_names[os.path.abspath(flow_file)] = flow_name
+
+
+def unregister_flow_selection(flow_file: str) -> None:
+    _selected_flow_names.pop(os.path.abspath(flow_file), None)
+
 
 def extract_flow_class_from_file(flow_file: str) -> FlowSpec:
     if not os.path.exists(flow_file):
@@ -248,7 +262,7 @@ def extract_flow_class_from_file(flow_file: str) -> FlowSpec:
         classes = inspect.getmembers(
             module, lambda x: inspect.isclass(x) or isinstance(x, FlowMutator)
         )
-        flow_cls = None
+        candidates = []
 
         for _, kls in classes:
             if isinstance(kls, FlowMutator):
@@ -257,16 +271,24 @@ def extract_flow_class_from_file(flow_file: str) -> FlowSpec:
                 kls is not FlowSpec
                 and kls.__module__ == module_name
                 and issubclass(kls, FlowSpec)
+                and kls not in candidates
             ):
-                if flow_cls is not None and flow_cls != kls:
-                    raise MetaflowException(
-                        "Multiple FlowSpec classes found in %s" % flow_file
-                    )
-                flow_cls = kls
+                candidates.append(kls)
 
-        if flow_cls is None:
+        selected_name = _selected_flow_names.get(os.path.abspath(flow_file))
+        if selected_name is not None:
+            for kls in candidates:
+                if kls.__name__ == selected_name:
+                    return kls
+            raise MetaflowException(
+                "No FlowSpec class named '%s' found in %s" % (selected_name, flow_file)
+            )
+
+        if len(candidates) > 1:
+            raise MetaflowException("Multiple FlowSpec classes found in %s" % flow_file)
+        if not candidates:
             raise MetaflowException("No FlowSpec class found in %s" % flow_file)
-        return flow_cls
+        return candidates[0]
     finally:
         # Only remove from path if we added it
         if path_was_added:
