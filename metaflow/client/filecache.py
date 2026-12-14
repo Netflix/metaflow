@@ -306,9 +306,17 @@ class FileCache(object):
                         sha, ext = os.path.splitext(obj)
                         if ext in [".cached", ".blob"]:
                             path = os.path.join(root, obj)
-                            objects.insert(
-                                0, (os.path.getctime(path), os.path.getsize(path), path)
-                            )
+                            try:
+                                objects.append(
+                                    (
+                                        os.path.getctime(path),
+                                        os.path.getsize(path),
+                                        path,
+                                    )
+                                )
+                            except OSError:
+                                # File may have been concurrently garbage collected.
+                                pass
 
         self._total = sum(size for _, size, _ in objects)
         self._objects = sorted(objects, reverse=False)

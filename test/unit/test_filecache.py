@@ -73,3 +73,27 @@ def test_create_file_closes_tmpfile_before_rename_and_unlink(monkeypatch, tmp_pa
         fc.create_file(str(tmp_path / "ds" / "aa" / "fail.blob"), b"hello")
     assert states == [("rename", True), ("unlink", True)]
     assert [p.name for p in target.parent.iterdir()] == ["ok.blob"]
+
+
+@pytest.mark.parametrize("failing_stat", ["getctime", "getsize"])
+def test_index_objects_skips_disappeared_files(monkeypatch, tmp_path, failing_stat):
+    gone = tmp_path / "ds" / "aa" / "gone.blob"
+    keep = tmp_path / "ds" / "bb" / "keep.cached"
+    for p, data in ((gone, b"vanish"), (keep, b"keep")):
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data)
+
+    real_fn = getattr(os.path, failing_stat)
+
+    def delete_then_stat(p):
+        if p == str(gone):
+            os.unlink(p)
+        return real_fn(p)
+
+    monkeypatch.setattr(filecache_mod.os.path, failing_stat, delete_then_stat)
+
+    fc = FileCache(cache_dir=str(tmp_path), max_size=10)
+    fc._index_objects()
+
+    assert fc._total == len(b"keep")
+    assert [path for _, _, path in fc._objects] == [str(keep)]
