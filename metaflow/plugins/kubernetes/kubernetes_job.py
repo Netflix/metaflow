@@ -652,6 +652,18 @@ class RunningJob(object):
         )
         return retval
 
+    @staticmethod
+    def _is_container_failed(terminated):
+        exit_code = terminated.get("exit_code")
+        reason = (terminated.get("reason") or "").lower()
+        return (exit_code is not None and exit_code != 0) or (
+            bool(reason) and reason != "completed"
+        )
+
+    @staticmethod
+    def _fmt_reason(st):
+        return ": ".join(filter(None, [st.get("reason"), st.get("message")])) or None
+
     @property
     def _have_containers_succeeded(self):
         container_statuses = self._pod.get("status", {}).get("container_statuses", [])
@@ -669,38 +681,21 @@ class RunningJob(object):
             if not terminated.get("finished_at"):
                 return False
 
-            # If finished_at is set AND reason is Completed
-            if terminated.get("reason", "").lower() != "completed":
+            # If finished_at is set AND reason is Completed without failure
+            if (
+                self._is_container_failed(terminated)
+                or terminated.get("reason", "").lower() != "completed"
+            ):
                 return False
 
         return True
 
     @property
     def _has_any_container_failed(self):
-        container_statuses = self._pod.get("status", {}).get("container_statuses", [])
-        if not container_statuses:
-            return False
-
-        for cstatus in container_statuses:
-            # If the terminated field is not set, the pod is still running. Too early
-            # to determine if any container failed.
-            terminated = cstatus.get("state", {}).get("terminated", {})
-            if not terminated:
-                return False
-
-            # If the terminated field is set but the `finished_at` field is not set,
-            # the pod is still considered as running. Too early to determine if any
-            # container failed.
-            if not terminated.get("finished_at"):
-                return False
-
-            # If finished_at is set AND reason is Error, it means that the
-            # container failed.
-            if terminated.get("reason", "").lower() == "error":
+        for cs in (self._pod.get("status") or {}).get("container_statuses") or []:
+            term = (cs.get("state") or {}).get("terminated")
+            if term and term.get("finished_at") and self._is_container_failed(term):
                 return True
-
-        # If none of the containers are marked as failed, the pod is not
-        # considered failed.
         return False
 
     @property
@@ -753,30 +748,20 @@ class RunningJob(object):
                     # If pod status is dirty, check for newer status
                     self._pod = self._fetch_pod()
                 if self._pod:
-                    if self._pod.get("status", {}).get("container_statuses") is None:
+                    pod_status = self._pod.get("status") or {}
+                    statuses = pod_status.get("container_statuses") or []
+                    if not statuses:
                         # We're done, but no container_statuses is set
                         # This can happen when the pod is evicted
-                        return None, ": ".join(
-                            filter(
-                                None,
-                                [
-                                    self._pod.get("status", {}).get("reason"),
-                                    self._pod.get("status", {}).get("message"),
-                                ],
-                            )
-                        )
+                        return None, self._fmt_reason(pod_status)
 
-                    for k, v in (
-                        self._pod.get("status", {})
-                        .get("container_statuses", [{}])[0]
-                        .get("state", {})
-                        .items()
-                    ):
-                        if v is not None:
-                            return v.get("exit_code"), ": ".join(
-                                filter(
-                                    None,
-                                    [v.get("reason"), v.get("message")],
-                                )
-                            )
+                    for cs in statuses:
+                        term = (cs.get("state") or {}).get("terminated")
+                        if term and self._is_container_failed(term):
+                            return term.get("exit_code"), self._fmt_reason(term)
+
+                    for cstatus in statuses:
+                        for v in (cstatus.get("state") or {}).values():
+                            if v is not None:
+                                return v.get("exit_code"), self._fmt_reason(v)
         return None, None
