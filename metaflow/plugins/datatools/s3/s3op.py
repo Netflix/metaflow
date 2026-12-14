@@ -20,13 +20,6 @@ from boto3.exceptions import RetriesExceededError, S3UploadFailedError
 from boto3.s3.transfer import TransferConfig
 from botocore.exceptions import ClientError, SSLError
 
-try:
-    # python2
-    from urlparse import urlparse
-except:
-    # python3
-    from urllib.parse import urlparse
-
 if __name__ == "__main__":
     # When launched standalone, point to our parent metaflow
     sys.path.insert(
@@ -41,6 +34,7 @@ from metaflow.util import TempDir, url_quote, url_unquote
 from metaflow.multicore_utils import parallel_map
 from metaflow.plugins.datatools.s3.s3util import (
     aws_retry,
+    parse_s3_url,
     read_in_chunks,
     get_timestamp,
     TRANSIENT_RETRY_LINE_CONTENT,
@@ -875,7 +869,7 @@ def lst(
     urllist = []
     to_iterate, _ = _populate_prefixes(prefixes, inputs)
     for _, prefix, url, _ in to_iterate:
-        src = urlparse(url, allow_fragments=False)
+        src = parse_s3_url(url)
         # We always consider the path being passed in to be a directory path so
         # we add a trailing slash to the path if it doesn't already have one.
         path_with_slash = src.path.lstrip("/")
@@ -987,7 +981,7 @@ def put(
                 yield input_line_idx, local, url, content_type, metadata, encryption
 
     def _make_url(idx, local, user_url, content_type, metadata, encryption):
-        src = urlparse(user_url, allow_fragments=False)
+        src = parse_s3_url(user_url)
         url = S3Url(
             url=user_url,
             bucket=src.netloc,
@@ -1159,7 +1153,7 @@ def get(
     urllist = []
     to_iterate, is_transient_retry = _populate_prefixes(prefixes, inputs)
     for idx, prefix, url, r in to_iterate:
-        src = urlparse(url, allow_fragments=False)
+        src = parse_s3_url(url)
         url = S3Url(
             url=url,
             bucket=src.netloc,
@@ -1306,7 +1300,7 @@ def info(
     urllist = []
     to_iterate, is_transient_retry = _populate_prefixes(prefixes, inputs)
     for idx, prefix, url, _ in to_iterate:
-        src = urlparse(url, allow_fragments=False)
+        src = parse_s3_url(url)
         url = S3Url(
             url=url,
             bucket=src.netloc,

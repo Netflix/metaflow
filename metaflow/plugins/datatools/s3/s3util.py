@@ -1,4 +1,5 @@
 from __future__ import print_function
+from collections import namedtuple
 from datetime import datetime
 import random
 import time
@@ -13,11 +14,34 @@ from metaflow.metaflow_config import (
     RETRY_WARNING_THRESHOLD,
 )
 
-
 TEST_S3_RETRY = "TEST_S3_RETRY" in os.environ
 
 TRANSIENT_RETRY_LINE_CONTENT = "<none>"
 TRANSIENT_RETRY_START_LINE = "### RETRY INPUTS ###"
+
+S3UrlParts = namedtuple("S3UrlParts", ["scheme", "netloc", "path"])
+
+
+def parse_s3_url(url):
+    """Split an S3 URL into (scheme, netloc, path) parts.
+
+    S3 keys may contain '?' and '#' verbatim, e.g. 'runs?x=1/code.tar'
+    or 'team#2/pkg.tar'. urllib's urlparse splits '?' into the query
+    (even with allow_fragments=False) and '#' into the fragment,
+    truncating such keys and colliding distinct keys such as 'a?b'
+    and 'a?c'. Split the URL manually instead: the scheme up to '://',
+    the bucket (netloc) up to the first '/', and the remainder is the
+    path, preserved exactly. The scheme is lowercased, matching
+    urlparse. A URL without '://' yields an empty scheme and netloc
+    with the input as the path.
+    """
+    if isinstance(url, bytes):
+        url = url.decode("utf-8")
+    scheme, sep, rest = url.partition("://")
+    if not sep:
+        return S3UrlParts("", "", url)
+    netloc, slash, path = rest.partition("/")
+    return S3UrlParts(scheme.lower(), netloc, slash + path if slash else "")
 
 
 def get_s3_client(s3_role_arn=None, s3_session_vars=None, s3_client_params=None):

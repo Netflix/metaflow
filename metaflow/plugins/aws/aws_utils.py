@@ -4,11 +4,13 @@ from metaflow.exception import MetaflowException
 
 
 def parse_s3_full_path(s3_uri):
-    from urllib.parse import urlparse
-
-    #  <scheme>://<netloc>/<path>;<params>?<query>#<fragment>
-    scheme, netloc, path, _, _, _ = urlparse(s3_uri)
-    assert scheme == "s3"
+    # S3 keys may contain '?' and '#' verbatim. urllib's urlparse would
+    # split '?' into the query and '#' into the fragment, truncating
+    # such keys, so split the URI manually instead:
+    #  <scheme>://<netloc>/<path>
+    scheme, sep, rest = s3_uri.partition("://")
+    netloc, _, path = rest.partition("/") if sep else ("", "", "")
+    assert scheme.lower() == "s3"
     assert netloc is not None
 
     bucket = netloc

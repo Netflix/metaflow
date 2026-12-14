@@ -36,15 +36,9 @@ from metaflow.exception import MetaflowException
 from metaflow.debug import debug
 import metaflow.tracing as tracing
 
-try:
-    # python2
-    from urlparse import urlparse
-except:
-    # python3
-    from urllib.parse import urlparse
-
 from .s3util import (
     get_s3_client,
+    parse_s3_url,
     read_in_chunks,
     get_timestamp,
     TRANSIENT_RETRY_START_LINE,
@@ -536,7 +530,7 @@ class S3(object):
                 raise MetaflowS3URLException(
                     "DATATOOLS_S3ROOT is not configured when trying to use S3 storage"
                 )
-            parsed = urlparse(DATATOOLS_S3ROOT)
+            parsed = parse_s3_url(DATATOOLS_S3ROOT)
             if not bucket:
                 bucket = parsed.netloc
             if not prefix:
@@ -555,7 +549,7 @@ class S3(object):
             self._s3root = "s3://%s" % os.path.join(bucket, prefix.strip("/"))
         elif s3root:
             # 2. use an explicit S3 prefix
-            parsed = urlparse(to_unicode(s3root))
+            parsed = parse_s3_url(to_unicode(s3root))
             if parsed.scheme != "s3":
                 raise MetaflowS3URLException(
                     "s3root needs to be an S3 URL prefixed with s3://."
@@ -615,9 +609,10 @@ class S3(object):
         # returned are Unicode.
         key = getattr(key_value, "key", key_value)
         if self._s3root is None:
-            # NOTE: S3 allows fragments as part of object names, e.g. /dataset #1/data.txt
-            # Without allow_fragments=False the parsed.path for an object name with fragments is incomplete.
-            parsed = urlparse(to_unicode(key), allow_fragments=False)
+            # NOTE: S3 allows '?' and '#' as part of object names, e.g.
+            # /dataset #1/data.txt. parse_s3_url preserves both verbatim,
+            # unlike urlparse which would truncate the key at '?'.
+            parsed = parse_s3_url(to_unicode(key))
             if parsed.scheme == "s3" and parsed.path:
                 return key
             else:
@@ -784,9 +779,10 @@ class S3(object):
         """
 
         url = self._url(key)
-        # NOTE: S3 allows fragments as part of object names, e.g. /dataset #1/data.txt
-        # Without allow_fragments=False the parsed src.path for an object name with fragments is incomplete.
-        src = urlparse(url, allow_fragments=False)
+        # NOTE: S3 allows '?' and '#' as part of object names, e.g.
+        # /dataset #1/data.txt. parse_s3_url preserves both verbatim,
+        # unlike urlparse which would truncate the key at '?'.
+        src = parse_s3_url(url)
 
         def _info(s3, tmp):
             resp = s3.head_object(Bucket=src.netloc, Key=src.path.lstrip('/"'))
@@ -912,9 +908,10 @@ class S3(object):
         DOWNLOAD_MAX_CHUNK = 2 * 1024 * 1024 * 1024 - 1
 
         url, r = self._url_and_range(key)
-        # NOTE: S3 allows fragments as part of object names, e.g. /dataset #1/data.txt
-        # Without allow_fragments=False the parsed src.path for an object name with fragments is incomplete.
-        src = urlparse(url, allow_fragments=False)
+        # NOTE: S3 allows '?' and '#' as part of object names, e.g.
+        # /dataset #1/data.txt. parse_s3_url preserves both verbatim,
+        # unlike urlparse which would truncate the key at '?'.
+        src = parse_s3_url(url)
 
         def _download(s3, tmp):
             if r:
@@ -1198,9 +1195,10 @@ class S3(object):
         blob.close = lambda: None
 
         url = self._url(key)
-        # NOTE: S3 allows fragments as part of object names, e.g. /dataset #1/data.txt
-        # Without allow_fragments=False the parsed src.path for an object name with fragments is incomplete.
-        src = urlparse(url, allow_fragments=False)
+        # NOTE: S3 allows '?' and '#' as part of object names, e.g.
+        # /dataset #1/data.txt. parse_s3_url preserves both verbatim,
+        # unlike urlparse which would truncate the key at '?'.
+        src = parse_s3_url(url)
         extra_args = None
         if content_type or metadata or self._encryption:
             extra_args = {}
