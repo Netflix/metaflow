@@ -91,3 +91,22 @@ def test_resolve_log_attempt_delegates_when_metadata_not_provided(minimal_task, 
 
     assert minimal_task._resolve_log_attempt(None) == 7
     current_attempt.assert_called_once_with()
+
+
+def test_metadata_dict_keeps_latest_attempt_values(minimal_task):
+    # Three attempts, returned out of time order. metadata_dict (and so
+    # current_attempt and the log accessors) must reflect attempt 2.
+    minimal_task._metaflow.metadata.get_object.return_value = [
+        {"field_name": "attempt", "value": "1", "ts_epoch": 2000},
+        {"field_name": "attempt_ok", "value": "False", "ts_epoch": 2001},
+        {"field_name": "attempt", "value": "2", "ts_epoch": 3000},
+        {"field_name": "attempt_ok", "value": "True", "ts_epoch": 3001},
+        {"field_name": "attempt", "value": "0", "ts_epoch": 1000},
+        {"field_name": "attempt_ok", "value": "False", "ts_epoch": 1001},
+    ]
+
+    meta = minimal_task.metadata_dict
+
+    assert meta["attempt"] == "2"
+    assert meta["attempt_ok"] == "True"
+    assert minimal_task.current_attempt == 2
