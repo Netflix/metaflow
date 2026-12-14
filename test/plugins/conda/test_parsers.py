@@ -145,3 +145,32 @@ def test_conda_parser_double_equals():
     content = "dependencies:\n  - numpy==1.21.2\n"
     result = conda_environment_yml_parser(content)
     assert result["packages"]["numpy"] == "1.21.2"
+
+
+def test_conda_parser_channel_pinned_dependency():
+    content = "dependencies:\n  - conda-forge::numpy=1.26\n"
+    result = conda_environment_yml_parser(content)
+
+    assert result["packages"]["conda-forge::numpy"] == "1.26"
+
+
+def test_conda_parser_channel_pinned_python_version():
+    content = "dependencies:\n  - conda-forge::python=3.10\n"
+    result = conda_environment_yml_parser(content)
+
+    assert result["python"] == "3.10"
+    assert result["packages"]["conda-forge::python"] == "3.10"
+
+
+@pytest.mark.parametrize(
+    "dependency",
+    [
+        "conda-forge:numpy=1.26",
+        "conda-forge:::numpy=1.26",
+    ],
+)
+def test_conda_parser_invalid_channel_separator(dependency):
+    content = f"dependencies:\n  - {dependency}\n"
+
+    with pytest.raises(ParserValueError):
+        conda_environment_yml_parser(content)
