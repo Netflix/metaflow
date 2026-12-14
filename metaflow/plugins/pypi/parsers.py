@@ -70,7 +70,7 @@ def requirements_txt_parser(content: str):
 
         dep_key = req.name
         if req.extras:
-            dep_key += f"[{','.join(req.extras)}]"
+            dep_key += f"[{','.join(sorted(req.extras))}]"
         if req.url:
             dep_key += f"@{req.url}"
 
@@ -160,7 +160,7 @@ def pyproject_toml_parser(content: str):
 
         dep_key = req.name
         if req.extras:
-            dep_key += f"[{','.join(req.extras)}]"
+            dep_key += f"[{','.join(sorted(req.extras))}]"
         if req.url:
             dep_key += f"@{req.url}"
 

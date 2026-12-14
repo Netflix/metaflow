@@ -1,3 +1,10 @@
+import json
+import os
+import subprocess
+import sys
+
+import pytest
+
 from metaflow.plugins.pypi.parsers import (
     requirements_txt_parser,
     conda_environment_yml_parser,
@@ -114,3 +121,28 @@ def test_toml_parser():
     assert result["python"] == ">=3.8"
     assert result["packages"]["dummypkg"] == "1.1.1"
     assert result["packages"]["anotherpkg"] == "0.0.1"
+
+
+_EXTRAS_KEYS_SCRIPT = """
+import json
+from metaflow.plugins.pypi.parsers import (
+    requirements_txt_parser,
+    pyproject_toml_parser,
+)
+
+req = requirements_txt_parser("pkg[zeta,alpha,mid]==1.0")
+toml = pyproject_toml_parser('[project]\\ndependencies = ["pkg[zeta,alpha,mid]==1.0"]')
+print(json.dumps([list(req["packages"]), list(toml["packages"])]))
+"""
+
+
+@pytest.mark.parametrize("hash_seed", [str(seed) for seed in range(8)])
+def test_extras_order_is_deterministic(hash_seed):
+    # Requirement.extras is a set, so its iteration order depends on
+    # PYTHONHASHSEED. The package key feeds the environment id hash, so it must
+    # not change from one process to the next for the same requirement.
+    env = dict(os.environ, PYTHONHASHSEED=hash_seed)
+    out = subprocess.check_output(
+        [sys.executable, "-c", _EXTRAS_KEYS_SCRIPT], env=env, text=True
+    )
+    assert json.loads(out) == [["pkg[alpha,mid,zeta]"], ["pkg[alpha,mid,zeta]"]]
