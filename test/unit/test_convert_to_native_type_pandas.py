@@ -103,3 +103,52 @@ class TestFromDataframeDoesNotMutateInput(unittest.TestCase):
 
     def test_truncate_true_preserves_input(self):
         self._assert_not_mutated(self._build_df(), truncate=True)
+
+
+@pytest.mark.parametrize(
+    "dtype",
+    ["object", "string"],
+    ids=["object_dtype", "string_dtype"],
+)
+def test_table_truncates_only_long_cells_in_column(dtype):
+    """Short strings and null placeholders must not get '...' when another cell > 30."""
+    exact_30 = "a" * 30
+    long_31 = "b" * 31
+    df = pd.DataFrame(
+        {
+            "text": pd.Series(["short", exact_30, long_31, None], dtype=dtype),
+        }
+    )
+
+    rendered = Table.from_dataframe(df, truncate=False).render()
+    col_values = [row[1] for row in rendered["data"]]
+
+    assert col_values == ["short", exact_30, "b" * 30 + "...", "null"]
+
+
+def test_table_truncates_only_long_cells_in_categorical_and_index():
+    long_cat = "c" * 35
+    long_idx = "i" * 32
+    df = pd.DataFrame(
+        {"cat": pd.Categorical(["ok", long_cat])},
+        index=pd.Index(["idx", long_idx]),
+    )
+
+    rendered = Table.from_dataframe(df, truncate=False).render()
+
+    assert rendered["data"] == [
+        ["idx", "ok"],
+        ["i" * 30 + "...", "c" * 30 + "..."],
+    ]
+
+
+def test_truncate_long_objects_preserves_na_and_empty_series():
+    mixed = pd.Series(["ok", "x" * 35, pd.NA], dtype="string")
+    truncated = TaskToDict._truncate_long_objects(mixed)
+
+    assert truncated.iloc[0] == "ok"
+    assert truncated.iloc[1] == "x" * 30 + "..."
+    assert pd.isna(truncated.iloc[2])
+
+    empty = pd.Series([], dtype="object")
+    assert len(TaskToDict._truncate_long_objects(empty)) == 0
