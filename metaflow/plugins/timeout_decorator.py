@@ -1,3 +1,4 @@
+import math
 import signal
 import traceback
 
@@ -38,19 +39,40 @@ class TimeoutDecorator(StepDecorator):
     defaults = {"seconds": 0, "minutes": 0, "hours": 0}
 
     def init(self):
-        # Initialize secs in __init__ so other decorators could safely use this
+        # Initialize secs in init so other decorators could safely use this
         # value without worrying about decorator order.
-        # Convert values in attributes to type:int since they can be type:str
-        # when passed using the CLI option --with.
-        self.secs = (
-            int(self.attributes["hours"]) * 3600
-            + int(self.attributes["minutes"]) * 60
-            + int(self.attributes["seconds"])
+        # Accept int, float, or numeric str (e.g. CLI --with) values, and convert
+        # the combined total to int seconds after scaling so fractional hours/minutes work.
+        parsed = {}
+        for unit in ("hours", "minutes", "seconds"):
+            raw = self.attributes[unit]
+            if isinstance(raw, bool):
+                raise MetaflowException(
+                    "@%s %s must be a non-negative number (got %r)."
+                    % (self.name, unit, raw)
+                )
+            try:
+                val = float(raw)
+            except (TypeError, ValueError) as exc:
+                raise MetaflowException(
+                    "@%s %s must be a non-negative number (got %r)."
+                    % (self.name, unit, raw)
+                ) from exc
+            if not math.isfinite(val) or val < 0:
+                raise MetaflowException(
+                    "@%s %s must be a finite non-negative number (got %r)."
+                    % (self.name, unit, raw)
+                )
+            parsed[unit] = val
+
+        total_secs = (
+            parsed["hours"] * 3600.0 + parsed["minutes"] * 60.0 + parsed["seconds"]
         )
+        self.secs = int(round(total_secs, 9))
 
     def step_init(self, flow, graph, step, decos, environment, flow_datastore, logger):
         self.logger = logger
-        if not self.secs:
+        if self.secs <= 0:
             raise MetaflowException("Specify a duration for @timeout.")
 
     def task_pre_step(
