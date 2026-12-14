@@ -43,9 +43,7 @@ def validate_env_vars(env_vars):
         if not isinstance(k, str):
             raise MetaflowException("Found non string key %s (%s)" % (str(k), type(k)))
         if not isinstance(v, str):
-            raise MetaflowException(
-                "Found non string value %s (%s)" % (str(v), type(v))
-            )
+            raise MetaflowException("Found non string value %s (%s)" % (k, type(v)))
         if not re.fullmatch("[a-zA-Z_][a-zA-Z0-9_]*", k):
             raise MetaflowException("Found invalid env var name '%s'." % k)
         for disallowed_prefix in DISALLOWED_SECRETS_ENV_VAR_PREFIXES:

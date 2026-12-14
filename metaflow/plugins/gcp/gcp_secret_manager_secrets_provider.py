@@ -143,8 +143,8 @@ class GcpSecretManagerSecretsProvider(SecretsProvider):
         )
         client = SecretManagerServiceClient(credentials=credentials)
         response = client.access_secret_version(request={"name": full_secret_name})
-        payload_str = response.payload.data.decode("UTF-8")
         if options.get("json", False):
+            payload_str = response.payload.data.decode("UTF-8")
             obj = json.loads(payload_str)
             if type(obj) == dict:
                 for k, v in obj.items():
@@ -161,9 +161,11 @@ class GcpSecretManagerSecretsProvider(SecretsProvider):
 
             if options.get("binary", False):
                 _sanitize_and_add_entry_to_result(
-                    env_var_name, base64.b64encode(response.payload.data)
+                    env_var_name,
+                    base64.b64encode(response.payload.data).decode("UTF-8"),
                 )
             else:
+                payload_str = response.payload.data.decode("UTF-8")
                 _sanitize_and_add_entry_to_result(env_var_name, payload_str)
 
         return result

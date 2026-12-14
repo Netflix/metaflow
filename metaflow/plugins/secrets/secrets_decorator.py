@@ -103,7 +103,7 @@ class SecretsDecorator(StepDecorator):
                 )
             try:
                 validate_env_vars(env_vars_for_secret)
-            except ValueError as e:
+            except MetaflowException as e:
                 raise MetaflowException(
                     "Invalid env vars from secret %s: %s"
                     % (secret_spec.secret_id, str(e))
