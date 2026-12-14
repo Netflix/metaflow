@@ -276,10 +276,9 @@ class CardDatastore(object):
             card_info = self.info_from_path(card_path, suffix=CardNameSuffix.CARD)
             if card_type is not None and card_info.type != card_type:
                 continue
-            elif card_hash is not None:
-                if not card_info.hash.startswith(card_hash):
-                    continue
-            elif card_id is not None and card_info.id != card_id:
+            if card_hash is not None and not card_info.hash.startswith(card_hash):
+                continue
+            if card_id is not None and card_info.id != card_id:
                 continue
 
             if task_card_path.is_file:
@@ -296,10 +295,9 @@ class CardDatastore(object):
             card_info = self.info_from_path(_pth, suffix=CardNameSuffix.DATA)
             if card_type is not None and card_info.type != card_type:
                 continue
-            elif card_hash is not None:
-                if not card_info.hash.startswith(card_hash):
-                    continue
-            elif card_id is not None and card_info.id != card_id:
+            if card_hash is not None and not card_info.hash.startswith(card_hash):
+                continue
+            if card_id is not None and card_info.id != card_id:
                 continue
             if data_path.is_file:
                 data_found.append(_pth)
