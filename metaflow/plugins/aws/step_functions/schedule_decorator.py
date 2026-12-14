@@ -19,8 +19,9 @@ class ScheduleDecorator(FlowDecorator):
         Run the workflow at [a custom Cron schedule](https://docs.aws.amazon.com/eventbridge/latest/userguide/scheduled-events.html#cron-expressions)
         specified by this expression.
     timezone : str, optional, default None
-        Timezone on which the schedule runs (default: None). Currently supported only for Argo workflows,
-        which accepts timezones in [IANA format](https://nodatime.org/TimeZones).
+        Timezone on which the schedule runs (default: None). Supported for Argo
+        workflows and AWS Step Functions, which accept timezones in
+        [IANA format](https://nodatime.org/TimeZones).
     """
 
     name = "schedule"
@@ -48,5 +49,5 @@ class ScheduleDecorator(FlowDecorator):
         else:
             self.schedule = None
 
-        # Argo Workflows supports the IANA timezone standard, e.g. America/Los_Angeles
+        # Argo Workflows and AWS EventBridge Scheduler support the IANA timezone standard, e.g. America/Los_Angeles
         self.timezone = self.attributes["timezone"]

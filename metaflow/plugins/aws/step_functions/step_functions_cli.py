@@ -718,7 +718,7 @@ def delete(obj, authorize=None):
 
     if schedule_deleted:
         obj.echo(
-            "Deleting Amazon EventBridge rule *{name}* as well...".format(
+            "Deleting Amazon EventBridge schedule/rule *{name}* as well...".format(
                 name=obj.state_machine_name
             ),
             bold=True,
