@@ -265,14 +265,21 @@ class FileCache(object):
             FileCache._makedirs(dirname)
         except:  # noqa E722
             raise FileCacheException("Could not create directory: %s" % dirname)
-        tmpfile = NamedTemporaryFile(dir=dirname, prefix="dlobj", delete=False)
+        tmp_name = None
         # Now write out the file
         try:
-            tmpfile.write(value)
-            tmpfile.flush()
-            os.rename(tmpfile.name, path)
+            with NamedTemporaryFile(
+                dir=dirname, prefix="dlobj", delete=False
+            ) as tmpfile:
+                tmp_name = tmpfile.name
+                tmpfile.write(value)
+            os.replace(tmp_name, path)
         except:  # noqa E722
-            os.unlink(tmpfile.name)
+            if tmp_name:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
             raise
         size = os.path.getsize(path)
         self._total += size
@@ -291,23 +298,27 @@ class FileCache(object):
         return None
 
     def _index_objects(self):
+        def _safe_listdir(path):
+            try:
+                return os.listdir(path)
+            except OSError:
+                return []
+
         objects = []
-        if os.path.exists(self._cache_dir):
-            for flow_ds_id in os.listdir(self._cache_dir):
-                root = os.path.join(self._cache_dir, flow_ds_id)
-                if not os.path.isdir(root):
-                    continue
-                for subdir in os.listdir(root):
-                    root = os.path.join(self._cache_dir, flow_ds_id, subdir)
-                    if not os.path.isdir(root):
-                        continue
-                    for obj in os.listdir(root):
-                        sha, ext = os.path.splitext(obj)
-                        if ext in ["cached", "blob"]:
-                            path = os.path.join(root, obj)
-                            objects.insert(
-                                0, (os.path.getctime(path), os.path.getsize(path), path)
-                            )
+        for flow_ds_id in _safe_listdir(self._cache_dir):
+            flow_dir = os.path.join(self._cache_dir, flow_ds_id)
+            for subdir in _safe_listdir(flow_dir):
+                subdir_path = os.path.join(flow_dir, subdir)
+                for obj in _safe_listdir(subdir_path):
+                    _, ext = os.path.splitext(obj)
+                    if ext in (".cached", ".blob"):
+                        path = os.path.join(subdir_path, obj)
+                        try:
+                            st = os.stat(path)
+                            objects.append((st.st_ctime, st.st_size, path))
+                        except OSError:
+                            # File may have been concurrently garbage collected.
+                            continue
 
         self._total = sum(size for _, size, _ in objects)
         self._objects = sorted(objects, reverse=False)
