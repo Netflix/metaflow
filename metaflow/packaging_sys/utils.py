@@ -12,7 +12,12 @@ def walk(
     exclude_tl_dirs: Optional[List[str]] = None,
 ) -> Generator[Tuple[str, str], None, None]:
     root = to_unicode(root)  # handle files/folder with non ascii chars
-    prefixlen = len("%s/" % os.path.dirname(root))
+    # Arcnames are relative to dirname(root): with a trailing separator ("/a/b/")
+    # that is root itself, without one ("/a/b") it keeps the last component.
+    # os.path.join adds a separator only when one is missing, so this also
+    # works when dirname(root) is "/" (flow in the filesystem root) or ""
+    # (relative root without a separator).
+    prefixlen = len(os.path.join(os.path.dirname(root), ""))
     for (
         path,
         _,
