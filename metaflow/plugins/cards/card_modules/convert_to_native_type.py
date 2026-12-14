@@ -342,6 +342,28 @@ class TaskToDict:
         return self._get_repr().repr(data_object)
 
     @staticmethod
+    def _truncate_long_objects(column_object):
+        """
+        Cast a column to string and truncate only cells exceeding 30 chars.
+
+        Parameters
+        ----------
+        column_object : pandas.Series
+            Series whose stringified values should be truncated per cell.
+
+        Returns
+        -------
+        pandas.Series
+            String-typed series where only values longer than 30 characters
+            are sliced to 30 characters with ``"..."`` appended.
+        """
+        as_str = column_object.astype("string")
+        if len(as_str) == 0:
+            return as_str
+        is_long = (as_str.str.len().fillna(0) > 30).astype(bool)
+        return as_str.where(~is_long, as_str.str.slice(0, 30) + "...")
+
+    @staticmethod
     def _parse_pandas_column(column_object):
         # There are two types of parsing we do here.
         # 1. We explicitly parse the types we know how to parse
@@ -349,16 +371,12 @@ class TaskToDict:
         #   - We do this because `datetime64` can match `datetime64[ns]` and `datetime64[ns, UTC]`
         #   - We do this because period can match `period[D]` and `period[2D]` etc.
         #   - There are just too many types to explicitly parse so we go by this heuristic
-        # We have a default parser called `truncate_long_objects` which type casts any column to string
-        # and truncates it to 30 characters.
+        # We have a default parser called `_truncate_long_objects` which type casts any column
+        # to string and truncates individual values longer than 30 characters.
         # If there is any form of TypeError or ValueError we set the column value to "Unsupported Type"
         # We also set columns which are have null values to "null" strings
         time_format = "%Y-%m-%dT%H:%M:%S%Z"
-        truncate_long_objects = lambda x: (
-            x.astype("string").str.slice(0, 30) + "..."
-            if len(x) > 0 and x.astype("string").str.len().max() > 30
-            else x.astype("string")
-        )
+        truncate_long_objects = TaskToDict._truncate_long_objects
         type_parser = {
             "int64": lambda x: x,
             "float64": lambda x: x,
