@@ -6,6 +6,19 @@ class ParserValueError(MetaflowException):
     headline = "Value error"
 
 
+def _build_dep_key(req):
+    # req.extras is a set, so joining it directly makes the key order
+    # depend on PYTHONHASHSEED. Sort the extras so the same requirement
+    # always produces the same key (and therefore the same environment
+    # ID) across runs.
+    dep_key = req.name
+    if req.extras:
+        dep_key += f"[{','.join(sorted(req.extras))}]"
+    if req.url:
+        dep_key += f"@{req.url}"
+    return dep_key
+
+
 def requirements_txt_parser(content: str):
     """
     Parse non-comment lines from a requirements.txt file as strictly valid
@@ -68,11 +81,7 @@ def requirements_txt_parser(content: str):
                 f"are not supported for line: '{line}'"
             )
 
-        dep_key = req.name
-        if req.extras:
-            dep_key += f"[{','.join(req.extras)}]"
-        if req.url:
-            dep_key += f"@{req.url}"
+        dep_key = _build_dep_key(req)
 
         dep_spec = str(req.specifier).lstrip(" =")
 
@@ -158,11 +167,7 @@ def pyproject_toml_parser(content: str):
                 f"Environment markers not supported for line: '{dep_line_stripped}'"
             )
 
-        dep_key = req.name
-        if req.extras:
-            dep_key += f"[{','.join(req.extras)}]"
-        if req.url:
-            dep_key += f"@{req.url}"
+        dep_key = _build_dep_key(req)
 
         dep_spec = str(req.specifier).lstrip("=")
 
