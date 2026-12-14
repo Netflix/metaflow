@@ -6,6 +6,15 @@ class ParserValueError(MetaflowException):
     headline = "Value error"
 
 
+def _resolve_python_version(current_version, new_spec, error_msg):
+    """Preserve an existing Python constraint when a new entry is unpinned."""
+    if not new_spec:
+        return current_version
+    if current_version is not None:
+        raise ParserValueError(error_msg)
+    return new_spec
+
+
 def requirements_txt_parser(content: str):
     """
     Parse non-comment lines from a requirements.txt file as strictly valid
@@ -77,11 +86,11 @@ def requirements_txt_parser(content: str):
         dep_spec = str(req.specifier).lstrip(" =")
 
         if req.name.lower() == "python":
-            if parsed["python"] is not None and dep_spec:
-                raise ParserValueError(
-                    f"Multiple Python version specs not allowed: '{line}'"
-                )
-            parsed["python"] = dep_spec or None
+            parsed["python"] = _resolve_python_version(
+                parsed["python"],
+                dep_spec,
+                f"Multiple Python version specs not allowed: '{line}'",
+            )
         else:
             parsed["packages"][dep_key] = dep_spec
 
@@ -142,7 +151,8 @@ def pyproject_toml_parser(content: str):
         # If present, store verbatim; note that PEP 621 does not necessarily
         # require "python" to be a dependency in the usual sense.
         # Example: "requires-python" = ">=3.7,<4"
-        parsed["python"] = requires_python.lstrip("=").strip()
+        parsed["python"] = requires_python.lstrip("=").strip() or None
+
 
     for dep_line in requirements:
         dep_line_stripped = dep_line.strip()
@@ -167,11 +177,11 @@ def pyproject_toml_parser(content: str):
         dep_spec = str(req.specifier).lstrip("=")
 
         if req.name.lower() == "python":
-            if parsed["python"] is not None and dep_spec:
-                raise ParserValueError(
-                    f"Multiple Python version specs not allowed: '{dep_line_stripped}'"
-                )
-            parsed["python"] = dep_spec or None
+            parsed["python"] = _resolve_python_version(
+                parsed["python"],
+                dep_spec,
+                f"Multiple Python version specs not allowed: '{dep_line_stripped}'",
+            )
         else:
             parsed["packages"][dep_key] = dep_spec
 
@@ -257,11 +267,11 @@ def conda_environment_yml_parser(content: str):
             version_spec = version_spec.lstrip("=").strip()
 
         if pkg_name.lower() == "python":
-            if python_version is not None and version_spec:
-                raise ParserValueError(
-                    f"Multiple Python version specs detected: '{dep_line}'"
-                )
-            python_version = version_spec
+            python_version = _resolve_python_version(
+                python_version,
+                version_spec,
+                f"Multiple Python version specs detected: '{dep_line}'",
+            )
         else:
             packages[pkg_name] = version_spec
 

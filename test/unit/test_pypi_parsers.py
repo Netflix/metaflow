@@ -114,3 +114,26 @@ def test_toml_parser():
     assert result["python"] == ">=3.8"
     assert result["packages"]["dummypkg"] == "1.1.1"
     assert result["packages"]["anotherpkg"] == "0.0.1"
+
+
+def test_bare_python_does_not_overwrite_version():
+    req_result = requirements_txt_parser("python==3.9\npython\nrequests\n")
+    assert req_result["python"] == "3.9"
+
+    yml_bare_only = conda_environment_yml_parser("dependencies:\n  - python\n")
+    assert yml_bare_only["python"] is None
+
+    yml_bare_first = conda_environment_yml_parser(
+        "dependencies:\n  - python\n  - python=3.9\n"
+    )
+    assert yml_bare_first["python"] == "3.9"
+
+    yml_version_first = conda_environment_yml_parser(
+        "dependencies:\n  - python=3.9\n  - python\n"
+    )
+    assert yml_version_first["python"] == "3.9"
+
+    toml_result = pyproject_toml_parser(
+        '[project]\nrequires-python = ">=3.8"\ndependencies = ["python"]\n'
+    )
+    assert toml_result["python"] == ">=3.8"

@@ -9,6 +9,7 @@ import pytest
 from metaflow.plugins.pypi.parsers import (
     ParserValueError,
     conda_environment_yml_parser,
+    pyproject_toml_parser,
     requirements_txt_parser,
 )
 
@@ -90,6 +91,21 @@ def test_requirements_parser_rye_lockfile_skip():
     assert result["packages"]["requests"] == "2.0"
 
 
+@pytest.mark.parametrize(
+    "content, expected_python",
+    [
+        ("python\nrequests\n", None),
+        ("python==3.9\npython\nrequests\n", "3.9"),
+        ("python\npython==3.9\nrequests\n", "3.9"),
+    ],
+    ids=["bare_only", "version_then_bare", "bare_then_version"],
+)
+def test_requirements_parser_bare_python(content, expected_python):
+    result = requirements_txt_parser(content)
+    assert result["python"] == expected_python
+    assert result["packages"] == {"requests": ""}
+
+
 # ---------------------------------------------------------------------------
 # conda_environment_yml_parser
 # ---------------------------------------------------------------------------
@@ -145,3 +161,66 @@ def test_conda_parser_double_equals():
     content = "dependencies:\n  - numpy==1.21.2\n"
     result = conda_environment_yml_parser(content)
     assert result["packages"]["numpy"] == "1.21.2"
+
+
+@pytest.mark.parametrize(
+    "content, expected_python",
+    [
+        ("dependencies:\n  - python\n  - numpy\n", None),
+        ("dependencies:\n  - python=3.9\n  - python\n  - numpy\n", "3.9"),
+        ("dependencies:\n  - python\n  - python=3.9\n  - numpy\n", "3.9"),
+    ],
+    ids=["bare_only", "version_then_bare", "bare_then_version"],
+)
+def test_conda_parser_bare_python(content, expected_python):
+    result = conda_environment_yml_parser(content)
+    assert result["python"] == expected_python
+    assert result["packages"] == {"numpy": ""}
+
+
+def test_conda_parser_multiple_python_rejected():
+    content = "dependencies:\n  - python=3.9\n  - python=3.10\n"
+    with pytest.raises(ParserValueError, match="Multiple Python version"):
+        conda_environment_yml_parser(content)
+
+
+# ---------------------------------------------------------------------------
+# pyproject_toml_parser
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "content, expected_python",
+    [
+        ('[project]\ndependencies = ["python", "requests"]\n', None),
+        (
+            '[project]\nrequires-python = ">=3.8"\ndependencies = ["python", "requests"]\n',
+            ">=3.8",
+        ),
+        (
+            '[project]\nrequires-python = ""\ndependencies = ["python==3.9", "requests"]\n',
+            "3.9",
+        ),
+        ('[project]\ndependencies = ["python==3.9", "python", "requests"]\n', "3.9"),
+        ('[project]\ndependencies = ["python", "python==3.9", "requests"]\n', "3.9"),
+    ],
+    ids=[
+        "bare_only",
+        "requires_python_then_bare",
+        "empty_requires_python_then_version",
+        "version_then_bare",
+        "bare_then_version",
+    ],
+)
+def test_toml_parser_bare_python(content, expected_python):
+    result = pyproject_toml_parser(content)
+    assert result["python"] == expected_python
+    assert result["packages"] == {"requests": ""}
+
+
+def test_toml_parser_multiple_python_rejected():
+    content = (
+        '[project]\nrequires-python = ">=3.8"\ndependencies = ["python==3.9"]\n'
+    )
+    with pytest.raises(ParserValueError, match="Multiple Python version"):
+        pyproject_toml_parser(content)
