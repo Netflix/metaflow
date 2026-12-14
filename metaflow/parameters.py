@@ -183,7 +183,11 @@ class DeployTimeField(object):
 
         if isinstance(self.parameter_type, list):
             if not any(isinstance(val, x) for x in self.parameter_type):
-                msg += "Expected one of the following %s." % TYPES[self.parameter_type]
+                expected = ", ".join(
+                    TYPES.get(x, getattr(x, "__name__", str(x)))
+                    for x in self.parameter_type
+                )
+                msg += "Expected one of the following: %s." % expected
                 raise ParameterFieldTypeMismatch(msg)
             return str(val) if self.return_str else val
         elif self.parameter_type in TYPES:
