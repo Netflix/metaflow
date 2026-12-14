@@ -40,15 +40,16 @@ def get_config_path(profile):
 def confirm_overwrite_config(profile):
     path = get_config_path(profile)
     if os.path.exists(path):
-        if not click.confirm(
+        answer = click.confirm(
             click.style(
                 "We found an existing configuration for your "
-                + "profile. Do you want to modify the existing "
-                + "configuration?",
+                "profile. Do you want to modify the existing "
+                "configuration?",
                 fg="red",
                 bold=True,
             )
-        ):
+        )
+        if not answer:
             echo(
                 "You can configure a different named profile by using the "
                 "--profile argument. You can activate this profile by setting "
