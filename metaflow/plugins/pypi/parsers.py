@@ -6,6 +6,28 @@ class ParserValueError(MetaflowException):
     headline = "Value error"
 
 
+def _format_dependency_key(req):
+    """
+    Format a parsed PEP 508 requirement into a deterministic package key.
+
+    Parameters
+    ----------
+    req : Requirement
+        Parsed PEP 508 requirement object.
+
+    Returns
+    -------
+    str
+        Canonical package key with sorted extras and optional direct URL.
+    """
+    dep_key = req.name
+    if req.extras:
+        dep_key += f"[{','.join(sorted(req.extras))}]"
+    if req.url:
+        dep_key += f"@{req.url}"
+    return dep_key
+
+
 def requirements_txt_parser(content: str):
     """
     Parse non-comment lines from a requirements.txt file as strictly valid
@@ -68,11 +90,7 @@ def requirements_txt_parser(content: str):
                 f"are not supported for line: '{line}'"
             )
 
-        dep_key = req.name
-        if req.extras:
-            dep_key += f"[{','.join(req.extras)}]"
-        if req.url:
-            dep_key += f"@{req.url}"
+        dep_key = _format_dependency_key(req)
 
         dep_spec = str(req.specifier).lstrip(" =")
 
@@ -158,11 +176,7 @@ def pyproject_toml_parser(content: str):
                 f"Environment markers not supported for line: '{dep_line_stripped}'"
             )
 
-        dep_key = req.name
-        if req.extras:
-            dep_key += f"[{','.join(req.extras)}]"
-        if req.url:
-            dep_key += f"@{req.url}"
+        dep_key = _format_dependency_key(req)
 
         dep_spec = str(req.specifier).lstrip("=")
 
