@@ -321,8 +321,11 @@ def test_comprehension_shadowing_self_is_allowed():
 
         @step
         def start(self):
-            objs = [_Holder()]
+            holder = _Holder()
+            objs = [holder]
             _ = [self.myval for self in objs for self.myval in [1, 2]]
+            _ = [0 for self, self.myval in [(holder, 1)]]
+            _ = (lambda self: [0 for self.myval in [1]])(holder)
             _ = [[y for self.myval in [1] for y in [2]] for self in objs]
             self.next(self.end)
 

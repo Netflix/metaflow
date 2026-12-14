@@ -266,14 +266,25 @@ class DAGNode(object):
                 return True
             return _is_attr_error_type(handler.type)
 
-        def _binds_name(target, name):
+        def _record_comp_target(target, guarded, shadowed):
+            if isinstance(target, ast.Attribute):
+                if (
+                    not shadowed
+                    and not guarded
+                    and isinstance(target.value, ast.Name)
+                    and target.value.id == self_name
+                ):
+                    assigned.setdefault(target.attr, base_lineno + target.lineno - 1)
+                return shadowed
             if isinstance(target, ast.Name):
-                return target.id == name
+                return shadowed or target.id == self_name
             if isinstance(target, (ast.Tuple, ast.List)):
-                return any(_binds_name(elt, name) for elt in target.elts)
+                for elt in target.elts:
+                    shadowed = _record_comp_target(elt, guarded, shadowed)
+                return shadowed
             if isinstance(target, ast.Starred):
-                return _binds_name(target.value, name)
-            return False
+                return _record_comp_target(target.value, guarded, shadowed)
+            return shadowed
 
         try_types = (ast.Try, ast.TryStar) if hasattr(ast, "TryStar") else (ast.Try,)
         comp_types = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
@@ -288,14 +299,34 @@ class DAGNode(object):
                 node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
             ):
                 return
+            if isinstance(node, ast.Lambda):
+                for default in (
+                    *node.args.defaults,
+                    *(d for d in node.args.kw_defaults if d is not None),
+                ):
+                    _visit(default, guarded, shadowed=shadowed)
+                lambda_args = [
+                    *(a.arg for a in getattr(node.args, "posonlyargs", ())),
+                    *(a.arg for a in node.args.args),
+                    *(a.arg for a in node.args.kwonlyargs),
+                ]
+                if node.args.vararg is not None:
+                    lambda_args.append(node.args.vararg.arg)
+                if node.args.kwarg is not None:
+                    lambda_args.append(node.args.kwarg.arg)
+                _visit(
+                    node.body,
+                    guarded,
+                    shadowed=shadowed or (self_name in lambda_args),
+                )
+                return
             if isinstance(node, comp_types):
                 comp_shadowed = False
                 for gen in node.generators:
                     _visit(gen.iter, guarded, shadowed=comp_shadowed)
-                    if not comp_shadowed and not guarded:
-                        _record(gen.target)
-                    if _binds_name(gen.target, self_name):
-                        comp_shadowed = True
+                    comp_shadowed = _record_comp_target(
+                        gen.target, guarded, comp_shadowed
+                    )
                     for cond in gen.ifs:
                         _visit(cond, guarded, shadowed=comp_shadowed)
                 for field_name in ("elt", "key", "value"):
