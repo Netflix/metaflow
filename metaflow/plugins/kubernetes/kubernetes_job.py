@@ -644,13 +644,14 @@ class RunningJob(object):
 
     @property
     def has_failed(self):
-        # Either the container is marked as failed or the Job is not allowed to
-        # # any more pods
+        # Detect failure in the container, pod, or Job status. A parallelism
+        # value of zero means this job was intentionally terminated.
+        if self._job["spec"].get("parallelism") == 0:
+            return False
         retval = self.is_done and (
             bool(self._job["status"].get("failed"))
             or (self._pod or {}).get("status", {}).get("phase") == "Failed"
             or self._has_any_container_failed()
-            or (self._job["spec"]["parallelism"] == 0)
         )
         return retval
 
