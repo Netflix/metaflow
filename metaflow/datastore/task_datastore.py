@@ -499,6 +499,10 @@ class TaskDataStore(object):
                 try:
                     blob, info = self._serialize_artifact(name, obj)
                 except Exception as e:
+                    # Drop any inherited/prior entry so a failed replacement
+                    # cannot expose an earlier step's value when done() runs.
+                    self._objects.pop(name, None)
+                    self._info.pop(name, None)
                     serialize_errors.append((name, e))
                     continue
 

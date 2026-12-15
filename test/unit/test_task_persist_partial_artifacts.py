@@ -142,3 +142,104 @@ def test_run_step_persists_partial_artifacts_when_step_also_crashes(
     assert "bad" not in read_ds
     assert read_ds["_task_ok"] is False
     assert "step exploded" in str(read_ds["_exception"])
+
+
+def test_run_step_removes_inherited_artifact_when_replacement_unpicklable(
+    tmp_path, monkeypatch
+):
+    """Overwriting an inherited artifact with an unpicklable value must not
+    expose the parent's value in the failed child task's datastore."""
+
+    class InheritOverwriteFlow(FlowSpec):
+        @step
+        def start(self):
+            self.shared = "parent_value"
+            self.untouched = "keep_me"
+            self.next(self.child)
+
+        @step
+        def child(self):
+            self.shared = threading.Lock()
+            self.next(self.end)
+
+        @step
+        def end(self):
+            pass
+
+    task, flow_datastore = _build_task(InheritOverwriteFlow, tmp_path, monkeypatch)
+    task.run_step(
+        step_name="start",
+        run_id="1",
+        task_id="1",
+        origin_run_id=None,
+        input_paths=["1/_parameters/0"],
+        split_index=None,
+        retry_count=0,
+        max_user_code_retries=0,
+    )
+
+    child_task, _ = _build_task(InheritOverwriteFlow, tmp_path, monkeypatch)
+    with pytest.raises(UnpicklableArtifactException, match='named "shared"'):
+        child_task.run_step(
+            step_name="child",
+            run_id="1",
+            task_id="2",
+            origin_run_id=None,
+            input_paths=["1/start/1"],
+            split_index=None,
+            retry_count=0,
+            max_user_code_retries=0,
+        )
+
+    child_ds = flow_datastore.get_task_datastore("1", "child", "2", mode="r")
+    assert "shared" not in child_ds
+    assert child_ds["untouched"] == "keep_me"
+    assert child_ds["_task_ok"] is False
+    assert child_ds["_success"] is False
+
+
+def test_run_step_skips_done_if_failed_status_save_errors(tmp_path, monkeypatch):
+    """If rewriting _task_ok=False/_success=False hits a storage error after
+    persist() failed, done() must not publish stale _task_ok=True/_success=True."""
+    from metaflow.datastore.exceptions import DataException
+    from metaflow.datastore.task_datastore import TaskDataStore
+
+    class StatusSaveErrorFlow(FlowSpec):
+        @step
+        def start(self):
+            self.a_good = "ok"
+            self.bad = threading.Lock()
+            self.next(self.end)
+
+        @step
+        def end(self):
+            pass
+
+    task, flow_datastore = _build_task(StatusSaveErrorFlow, tmp_path, monkeypatch)
+
+    orig_save_artifacts = TaskDataStore.save_artifacts
+
+    def flaky_save_artifacts(self, artifacts_iter, len_hint=0):
+        if self._step_name == "start":
+            if not getattr(self, "_first_start_call_done", False):
+                self._first_start_call_done = True
+                return orig_save_artifacts(self, artifacts_iter, len_hint=len_hint)
+            raise RuntimeError("transient storage failure")
+        return orig_save_artifacts(self, artifacts_iter, len_hint=len_hint)
+
+    monkeypatch.setattr(TaskDataStore, "save_artifacts", flaky_save_artifacts)
+
+    with pytest.raises(UnpicklableArtifactException, match='named "bad"'):
+        task.run_step(
+            step_name="start",
+            run_id="1",
+            task_id="1",
+            origin_run_id=None,
+            input_paths=["1/_parameters/0"],
+            split_index=None,
+            retry_count=0,
+            max_user_code_retries=0,
+        )
+
+    with pytest.raises(DataException, match="No completed attempts"):
+        flow_datastore.get_task_datastore("1", "start", "1", mode="r")

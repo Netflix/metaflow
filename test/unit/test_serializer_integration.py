@@ -510,6 +510,31 @@ def test_save_artifacts_multiple_failures_raises_first_and_warns(task_datastore)
     assert dict(task_datastore.load_artifacts(["good_middle"])) == {"good_middle": "ok"}
 
 
+def test_save_artifacts_removes_stale_entry_when_replacement_fails(task_datastore):
+    """If an artifact already exists in _objects/_info (e.g. inherited from a
+    parent step) and overwriting it fails serialization, the stale entry must
+    be removed rather than exposing the old value."""
+    import threading
+
+    from metaflow.datastore.exceptions import UnpicklableArtifactException
+
+    task_datastore.save_artifacts(iter([("inherited", "old_value"), ("keep", 1)]))
+    assert "inherited" in task_datastore._objects
+    assert "inherited" in task_datastore._info
+
+    with pytest.raises(UnpicklableArtifactException, match='named "inherited"'):
+        task_datastore.save_artifacts(
+            iter([("inherited", threading.Lock()), ("fresh", 2)])
+        )
+
+    assert "inherited" not in task_datastore._objects
+    assert "inherited" not in task_datastore._info
+    assert dict(task_datastore.load_artifacts(["keep", "fresh"])) == {
+        "keep": 1,
+        "fresh": 2,
+    }
+
+
 def test_extension_metaflow_exception_passes_through(task_datastore):
     """An extension serializer raising a ``MetaflowException`` subclass must
     propagate as-is — wrapping it in ``DataException`` would obscure the
