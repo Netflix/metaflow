@@ -4,7 +4,14 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 
 from metaflow.client import core as client_core
-from metaflow.client.core import Flow, Metaflow, Run, get_namespace, namespace
+from metaflow.client.core import (
+    DataArtifact,
+    Flow,
+    Metaflow,
+    Run,
+    get_namespace,
+    namespace,
+)
 from metaflow.exception import MetaflowException, MetaflowInternalError
 from metaflow.plugins.metadata_providers.local import LocalMetadataProvider
 from metaflow.plugins.metadata_providers.service import (
@@ -997,3 +1004,197 @@ def test_triggered_run_isolates_metadata_endpoint_across_runs(monkeypatch):
     assert run_b["start"].tags == frozenset(["from-b"])
     assert global_run["start"].tags == frozenset(["from-global"])
     assert run_a.parent._metaflow is run_a._metaflow
+
+
+def test_resumed_task_metadata_and_graph_neighbors_use_selected_service(monkeypatch):
+    graph_info = {
+        "start_step": "start",
+        "end_step": "end",
+        "steps": {
+            "start": {"type": "start", "next": ["end"]},
+            "end": {"type": "end", "next": []},
+        },
+    }
+    responses = {
+        (
+            "http://service-a:8080",
+            "/flows/ExampleFlow/runs/1/steps/end/tasks/11/metadata",
+        ): [
+            {
+                "field_name": "ds-root",
+                "value": "/wrong-from-a",
+                "ts_epoch": 1000,
+                "type": "ds-root",
+            }
+        ],
+        ("http://service-b:8080", "/flows/ExampleFlow/runs/2"): _record(2),
+        ("http://service-b:8080", "/flows/ExampleFlow/runs/2/steps/start"): {
+            "flow_id": "ExampleFlow",
+            "run_number": 2,
+            "step_name": "start",
+            "ts_epoch": 2000,
+        },
+        ("http://service-b:8080", "/flows/ExampleFlow/runs/2/steps/end"): {
+            "flow_id": "ExampleFlow",
+            "run_number": 2,
+            "step_name": "end",
+            "ts_epoch": 2001,
+        },
+        (
+            "http://service-b:8080",
+            "/flows/ExampleFlow/runs/2/steps/start/tasks",
+        ): [
+            {
+                "flow_id": "ExampleFlow",
+                "run_number": 2,
+                "step_name": "start",
+                "task_id": "20",
+                "ts_epoch": 2000,
+            }
+        ],
+        (
+            "http://service-b:8080",
+            "/flows/ExampleFlow/runs/2/steps/end/tasks",
+        ): [
+            {
+                "flow_id": "ExampleFlow",
+                "run_number": 2,
+                "step_name": "end",
+                "task_id": "21",
+                "ts_epoch": 2001,
+            }
+        ],
+        (
+            "http://service-b:8080",
+            "/flows/ExampleFlow/runs/2/steps/start/tasks/20",
+        ): {
+            "flow_id": "ExampleFlow",
+            "run_number": 2,
+            "step_name": "start",
+            "task_id": "20",
+            "ts_epoch": 2000,
+        },
+        (
+            "http://service-b:8080",
+            "/flows/ExampleFlow/runs/2/steps/end/tasks/21",
+        ): {
+            "flow_id": "ExampleFlow",
+            "run_number": 2,
+            "step_name": "end",
+            "task_id": "21",
+            "ts_epoch": 2001,
+        },
+        (
+            "http://service-b:8080",
+            "/flows/ExampleFlow/runs/2/steps/start/tasks/20/metadata",
+        ): [],
+        (
+            "http://service-b:8080",
+            "/flows/ExampleFlow/runs/2/steps/end/tasks/21/metadata",
+        ): [
+            {
+                "field_name": "origin-run-id",
+                "value": "1",
+                "ts_epoch": 2001,
+                "type": "origin-run-id",
+            },
+            {
+                "field_name": "origin-task-id",
+                "value": "11",
+                "ts_epoch": 2001,
+                "type": "origin-task-id",
+            },
+        ],
+        (
+            "http://service-b:8080",
+            "/flows/ExampleFlow/runs/1/steps/end/tasks/11",
+        ): {
+            "flow_id": "ExampleFlow",
+            "run_number": 1,
+            "step_name": "end",
+            "task_id": "11",
+            "ts_epoch": 1000,
+        },
+        (
+            "http://service-b:8080",
+            "/flows/ExampleFlow/runs/1/steps/end/tasks/11/metadata",
+        ): [
+            {
+                "field_name": "ds-root",
+                "value": "/right-from-b",
+                "ts_epoch": 1000,
+                "type": "ds-root",
+            }
+        ],
+        (
+            "http://service-b:8080",
+            "/flows/ExampleFlow/runs/2/steps/start/tasks/20/artifacts/_graph_info",
+        ): {
+            "flow_id": "ExampleFlow",
+            "run_number": 2,
+            "step_name": "start",
+            "task_id": "20",
+            "name": "_graph_info",
+            "ts_epoch": 2000,
+        },
+        (
+            "http://service-b:8080",
+            "/flows/ExampleFlow/runs/2/steps/end/tasks/21/artifacts/_graph_info",
+        ): {
+            "flow_id": "ExampleFlow",
+            "run_number": 2,
+            "step_name": "end",
+            "task_id": "21",
+            "name": "_graph_info",
+            "ts_epoch": 2001,
+        },
+        (
+            "http://service-b:8080",
+            "/flows/ExampleFlow/runs/2/steps/start/filtered_tasks",
+        ): ["ExampleFlow/2/start/20"],
+        (
+            "http://service-b:8080",
+            "/flows/ExampleFlow/runs/2/steps/end/filtered_tasks",
+        ): ["ExampleFlow/2/end/21"],
+    }
+
+    def fake_request(cls, monitor, path, method, **kwargs):
+        base_path = path.split("?", 1)[0]
+        record = responses.get((cls.INFO, base_path))
+        if record is None:
+            raise ServiceException(
+                "not found: %s @ %s" % (base_path, cls.INFO), http_code=404
+            )
+        return record, True
+
+    monkeypatch.setattr(client_core, "current_metadata", ServiceMetadataProvider)
+    monkeypatch.setattr(ServiceMetadataProvider, "_INFO", "http://service-a:8080")
+    monkeypatch.setattr(
+        ServiceMetadataProvider, "compute_info", classmethod(lambda cls, v: v)
+    )
+    monkeypatch.setattr(
+        ServiceMetadataProvider, "_version", classmethod(lambda cls, monitor: "2.5.0")
+    )
+    monkeypatch.setattr(ServiceMetadataProvider, "_request", classmethod(fake_request))
+    monkeypatch.setattr(DataArtifact, "data", property(lambda self: graph_info))
+
+    run_b = Run(
+        "ExampleFlow/2",
+        _namespace_check=False,
+        _current_metadata="service@http://service-b:8080",
+    )
+    start_step = run_b["start"]
+    end_step = run_b["end"]
+    start_task = start_step["20"]
+    end_task = end_step["21"]
+
+    assert end_task.metadata_dict["ds-root"] == "/right-from-b"
+    assert [s.id for s in end_step.parent_steps] == ["start"]
+    assert all(s._metaflow is run_b._metaflow for s in end_step.parent_steps)
+    assert [s.id for s in start_step.child_steps] == ["end"]
+    assert all(s._metaflow is run_b._metaflow for s in start_step.child_steps)
+    assert [t.id for t in end_task.parent_tasks] == ["20"]
+    assert all(t._metaflow is run_b._metaflow for t in end_task.parent_tasks)
+    assert [t.id for t in start_task.child_tasks] == ["21"]
+    assert all(t._metaflow is run_b._metaflow for t in start_task.child_tasks)
+    assert ServiceMetadataProvider.INFO == "http://service-a:8080"

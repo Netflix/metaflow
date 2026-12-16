@@ -1419,7 +1419,9 @@ class Task(MetaflowObject):
         """
         parent_task_pathspecs = self.parent_task_pathspecs
         for pathspec in parent_task_pathspecs:
-            yield Task(pathspec=pathspec, _namespace_check=False)
+            yield Task(
+                pathspec=pathspec, _namespace_check=False, _metaflow=self._metaflow
+            )
 
     @property
     def child_tasks(self) -> Iterator["Task"]:
@@ -1432,7 +1434,9 @@ class Task(MetaflowObject):
             Child task of the current task
         """
         for pathspec in self.child_task_pathspecs:
-            yield Task(pathspec=pathspec, _namespace_check=False)
+            yield Task(
+                pathspec=pathspec, _namespace_check=False, _metaflow=self._metaflow
+            )
 
     @property
     def metadata(self) -> List[Metadata]:
@@ -1483,7 +1487,9 @@ class Task(MetaflowObject):
             origin_obj_pathcomponents[1] = origin_run_id
             origin_obj_pathcomponents[3] = origin_task_id
             origin_task = Task(
-                "/".join(origin_obj_pathcomponents), _namespace_check=False
+                "/".join(origin_obj_pathcomponents),
+                _namespace_check=False,
+                _metaflow=self._metaflow,
             )
             latest_metadata = {
                 m.name: m
@@ -2175,7 +2181,11 @@ class Step(MetaflowObject):
             flow, run, _ = self.path_components
             for node_name, attributes in graph_info["steps"].items():
                 if self.id in attributes["next"]:
-                    yield Step(f"{flow}/{run}/{node_name}", _namespace_check=False)
+                    yield Step(
+                        f"{flow}/{run}/{node_name}",
+                        _namespace_check=False,
+                        _metaflow=self._metaflow,
+                    )
 
     @property
     def child_steps(self) -> Iterator["Step"]:
@@ -2193,7 +2203,11 @@ class Step(MetaflowObject):
         if self.id != end_step:
             flow, run, _ = self.path_components
             for next_step in graph_info["steps"][self.id]["next"]:
-                yield Step(f"{flow}/{run}/{next_step}", _namespace_check=False)
+                yield Step(
+                    f"{flow}/{run}/{next_step}",
+                    _namespace_check=False,
+                    _metaflow=self._metaflow,
+                )
 
 
 class Run(MetaflowObject):
