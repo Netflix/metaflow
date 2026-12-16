@@ -122,9 +122,9 @@ def test_secret_parameters_use_stdin_and_stay_out_of_debug_logs(
         secret_client_params=secret_params,
     ) as client:
         client._s3op_with_retries("list", inputs="unused")
-    command = run.call_args.args[0]
+    command = run.call_args[0][0]
     assert "--secret-client-params-stdin" in command
-    assert json.loads(run.call_args.kwargs["input"]) == secret_params
+    assert json.loads(run.call_args[1]["input"]) == secret_params
     assert "us-east-1" in " ".join(command)
     for value in secret_params.values():
         assert value not in " ".join(command)
@@ -139,9 +139,9 @@ def test_callers_without_secrets_keep_the_existing_subprocess_transport(
         tmproot=str(tmp_path), client_params={"region_name": "us-east-1"}
     ) as client:
         client._s3op_with_retries("list", inputs="unused")
-    assert "input" not in run.call_args.kwargs
-    assert "--secret-client-params-stdin" not in run.call_args.args[0]
-    assert "--s3clientparams" in run.call_args.args[0]
+    assert "input" not in run.call_args[1]
+    assert "--secret-client-params-stdin" not in run.call_args[0][0]
+    assert "--s3clientparams" in run.call_args[0][0]
 
 
 def test_legacy_aws_credentials_are_redacted_in_debug_logs(
@@ -154,7 +154,7 @@ def test_legacy_aws_credentials_are_redacted_in_debug_logs(
     for value in secret_params.values():
         assert value not in str(log.call_args_list)
         # Legacy callers retain their existing argv transport.
-        assert value in " ".join(run.call_args.args[0])
+        assert value in " ".join(run.call_args[0][0])
 
 
 def test_secret_parameters_are_resent_when_a_transfer_is_retried(
@@ -181,7 +181,7 @@ def test_secret_parameters_are_resent_when_a_transfer_is_retried(
     assert lines == [b"s3://bucket/one local-file"]
     assert run.call_count == 2
     assert all(
-        json.loads(call.kwargs["input"]) == secret_params for call in run.call_args_list
+        json.loads(call[1]["input"]) == secret_params for call in run.call_args_list
     )
 
 
@@ -298,7 +298,7 @@ def test_secrets_work_for_single_and_bulk_transfers_without_appearing_in_logs(
     output = capfd.readouterr()
     for value in secret_params.values():
         assert value not in output.out + output.err
-        assert all(value not in " ".join(call.args[0]) for call in run.call_args_list)
+        assert all(value not in " ".join(call[0][0]) for call in run.call_args_list)
 
 
 def test_existing_bulk_transfers_still_accept_client_params(
