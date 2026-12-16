@@ -2741,6 +2741,8 @@ class Metaflow(object):
     def __init__(self, _current_metadata: Optional[str] = None):
         if _current_metadata:
             provider, info = _metadata(_current_metadata)
+            if isinstance(provider, type):
+                provider = type(provider.__name__, (provider,), {})
             self.metadata = provider
             if info:
                 self.metadata.INFO = info

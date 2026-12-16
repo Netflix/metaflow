@@ -911,53 +911,89 @@ def test_metaflow_object_preserves_passed_metaflow_over_global(monkeypatch):
     assert [s._metaflow for s in iter_steps] == [mf]
 
 
-def test_triggered_run_uses_metadata_for_flow_and_propagates_to_children(monkeypatch):
-    class MissingGlobalProvider:
-        @classmethod
-        def get_object(cls, *args, **kwargs):
-            return None
+def test_triggered_run_isolates_metadata_endpoint_across_runs(monkeypatch):
+    responses = {
+        ("http://global.meta:8080", "/flows/ExampleFlow/runs/1"): _record(
+            1, tags=["from-global"]
+        ),
+        ("http://global.meta:8080", "/flows/ExampleFlow/runs/1/steps/start"): {
+            "flow_id": "ExampleFlow",
+            "run_number": 1,
+            "step_name": "start",
+            "ts_epoch": 1000,
+            "tags": ["from-global"],
+            "system_tags": [],
+        },
+        ("http://service-a:8080", "/flows/ExampleFlow"): {
+            "flow_id": "ExampleFlow",
+            "ts_epoch": 10000,
+        },
+        ("http://service-a:8080", "/flows/ExampleFlow/runs/10"): _record(
+            10, tags=["from-a"]
+        ),
+        ("http://service-a:8080", "/flows/ExampleFlow/runs/10/steps/start"): {
+            "flow_id": "ExampleFlow",
+            "run_number": 10,
+            "step_name": "start",
+            "ts_epoch": 10000,
+            "tags": ["from-a"],
+            "system_tags": [],
+        },
+        ("http://service-b:8080", "/flows/ExampleFlow/runs/10"): _record(
+            10, tags=["from-b"]
+        ),
+        ("http://service-b:8080", "/flows/ExampleFlow/runs/10/steps/start"): {
+            "flow_id": "ExampleFlow",
+            "run_number": 10,
+            "step_name": "start",
+            "ts_epoch": 20000,
+            "tags": ["from-b"],
+            "system_tags": [],
+        },
+    }
 
-    def fake_service_get_object(cls, obj_type, sub_type, filters, attempt, *args):
-        if (obj_type, sub_type) == ("run", "self") and args == ("ExampleFlow", "42"):
-            return _record(42)
-        if (obj_type, sub_type) == ("flow", "self") and args == ("ExampleFlow",):
-            return {"flow_id": "ExampleFlow", "ts_epoch": 42000}
-        if (obj_type, sub_type) == ("step", "self") and args == (
-            "ExampleFlow",
-            "42",
-            "start",
-        ):
-            return {
-                "flow_id": "ExampleFlow",
-                "run_number": 42,
-                "step_name": "start",
-                "ts_epoch": 42000,
-            }
-        return None
+    def fake_request(cls, monitor, path, method, **kwargs):
+        record = responses.get((cls.INFO, path))
+        if record is None:
+            raise ServiceException("not found", http_code=404)
+        return record, True
 
-    monkeypatch.setattr(client_core, "current_metadata", MissingGlobalProvider)
-    monkeypatch.setattr(ServiceMetadataProvider, "_INFO", None)
+    monkeypatch.setattr(client_core, "current_metadata", ServiceMetadataProvider)
+    monkeypatch.setattr(ServiceMetadataProvider, "_INFO", "http://global.meta:8080")
     monkeypatch.setattr(
         ServiceMetadataProvider, "compute_info", classmethod(lambda cls, v: v)
     )
-    monkeypatch.setattr(
-        ServiceMetadataProvider, "get_object", classmethod(fake_service_get_object)
-    )
+    monkeypatch.setattr(ServiceMetadataProvider, "_request", classmethod(fake_request))
 
-    tr = TriggeredRun(
+    global_run = Run("ExampleFlow/1", _namespace_check=False)
+    tr_a = TriggeredRun(
         deployer=None,
         content=json.dumps(
             {
-                "metadata": "service@http://custom.meta:8080",
-                "pathspec": "ExampleFlow/42",
-                "name": "42",
+                "metadata": "service@http://service-a:8080",
+                "pathspec": "ExampleFlow/10",
+                "name": "10",
+            }
+        ),
+    )
+    tr_b = TriggeredRun(
+        deployer=None,
+        content=json.dumps(
+            {
+                "metadata": "service@http://service-b:8080",
+                "pathspec": "ExampleFlow/10",
+                "name": "10",
             }
         ),
     )
 
-    run = tr.wait_for_run(check_interval=0, timeout=1)
+    run_a = tr_a.wait_for_run(check_interval=0, timeout=1)
+    run_b = tr_b.wait_for_run(check_interval=0, timeout=1)
 
-    assert run.id == "42"
-    assert run._metaflow.metadata is ServiceMetadataProvider
-    assert run.parent._metaflow is run._metaflow
-    assert run["start"]._metaflow is run._metaflow
+    assert ServiceMetadataProvider.INFO == "http://global.meta:8080"
+    assert run_a._metaflow.metadata.metadata_str() == "service@http://service-a:8080"
+    assert run_b._metaflow.metadata.metadata_str() == "service@http://service-b:8080"
+    assert run_a["start"].tags == frozenset(["from-a"])
+    assert run_b["start"].tags == frozenset(["from-b"])
+    assert global_run["start"].tags == frozenset(["from-global"])
+    assert run_a.parent._metaflow is run_a._metaflow
