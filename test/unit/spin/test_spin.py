@@ -184,12 +184,14 @@ def test_spin_with_parameters_raises_error(simple_parameter_run):
             pass
 
 
-# NOTE: This test has to be the last test because it modifies the metadata
-# provider when calling inspect_spin
-def test_inspect_spin_client_access(simple_parameter_run):
+def test_inspect_spin_client_access(simple_parameter_run, monkeypatch):
     """Test accessing spin artifacts using inspect_spin client directly."""
     from metaflow import inspect_spin, Task
+    from metaflow.client import core as client_core
     import tempfile
+
+    # Restore the original metadata provider after this test.
+    monkeypatch.setattr(client_core, "current_metadata", client_core.current_metadata)
 
     step_name = "start"
     task = simple_parameter_run[step_name].task
