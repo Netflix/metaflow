@@ -198,18 +198,17 @@ def test_invalid_stdin_is_rejected_without_echoing_its_contents(value, capture_c
     assert received == []
 
 
-def test_cli_merges_secret_parameters_without_mutating_inputs(
-    secret_params, capture_cli
-):
+def test_cli_merges_stdin_parameters_without_mutating_inputs(capture_cli):
     command, received = capture_cli
     ordinary = {"region_name": "us-east-1"}
+    extra = {"endpoint_url": "http://localhost:9000"}
     result = CliRunner().invoke(
         command,
         ["--s3clientparams", json.dumps(ordinary), "--secret-client-params-stdin"],
-        input=json.dumps(secret_params),
+        input=json.dumps(extra),
     )
     assert result.exit_code == 0, result.output
-    assert received == [dict(ordinary, **secret_params)]
+    assert received == [dict(ordinary, **extra)]
     assert ordinary == {"region_name": "us-east-1"}
 
 
