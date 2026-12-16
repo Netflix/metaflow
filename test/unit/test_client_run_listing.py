@@ -1,14 +1,17 @@
+import json
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-from metaflow.client.core import Flow, get_namespace, namespace
+from metaflow.client import core as client_core
+from metaflow.client.core import Flow, Metaflow, Run, get_namespace, namespace
 from metaflow.exception import MetaflowException, MetaflowInternalError
 from metaflow.plugins.metadata_providers.local import LocalMetadataProvider
 from metaflow.plugins.metadata_providers.service import (
     ServiceException,
     ServiceMetadataProvider,
 )
+from metaflow.runner.deployer import TriggeredRun
 
 PAGINATING_SERVICE_VERSION = (
     ServiceMetadataProvider._MIN_SERVICE_VERSION_WITH_CURSOR_PAGINATION
@@ -855,3 +858,106 @@ def test_service_paginated_iterator_validates_before_any_http(monkeypatch):
     # 'flow' is not slotted below 'run' -> nonsensical; must raise before any call.
     with pytest.raises(MetaflowInternalError, match="not allowed"):
         list(ServiceMetadataProvider.iter_objects("run", "flow", None, None, "F", "1"))
+
+
+def test_metaflow_object_preserves_passed_metaflow_over_global(monkeypatch):
+    class GlobalProvider:
+        @classmethod
+        def get_object(cls, *args, **kwargs):
+            raise AssertionError("global metadata should not be queried")
+
+    class ScopedProvider:
+        @classmethod
+        def get_object(cls, obj_type, sub_type, filters, attempt, *args):
+            records = {
+                ("root", "flow"): [{"flow_id": "ExampleFlow", "ts_epoch": 1000}],
+                ("flow", "self"): {"flow_id": "ExampleFlow", "ts_epoch": 1000},
+                ("flow", "run"): [_record(1)],
+                ("run", "self"): _record(1),
+                ("run", "step"): [
+                    {
+                        "flow_id": "ExampleFlow",
+                        "run_number": 1,
+                        "step_name": "start",
+                        "ts_epoch": 1000,
+                    }
+                ],
+                ("step", "self"): {
+                    "flow_id": "ExampleFlow",
+                    "run_number": 1,
+                    "step_name": "start",
+                    "ts_epoch": 1000,
+                },
+            }
+            return records.get((obj_type, sub_type))
+
+    monkeypatch.setattr(client_core, "current_metadata", GlobalProvider)
+    monkeypatch.setattr(client_core, "current_namespace", None)
+    mf = Metaflow.__new__(Metaflow)
+    mf.metadata = ScopedProvider
+
+    flows = list(mf)
+    assert [f.id for f in flows] == ["ExampleFlow"]
+    assert flows[0]._metaflow is mf
+
+    flow = mf["ExampleFlow"]
+    run = Run("ExampleFlow/1", _namespace_check=False, _metaflow=mf)
+    step = run["start"]
+    iter_steps = list(run)
+
+    assert flow._metaflow is mf
+    assert run.parent._metaflow is mf
+    assert step._metaflow is mf
+    assert [s._metaflow for s in iter_steps] == [mf]
+
+
+def test_triggered_run_uses_metadata_for_flow_and_propagates_to_children(monkeypatch):
+    class MissingGlobalProvider:
+        @classmethod
+        def get_object(cls, *args, **kwargs):
+            return None
+
+    def fake_service_get_object(cls, obj_type, sub_type, filters, attempt, *args):
+        if (obj_type, sub_type) == ("run", "self") and args == ("ExampleFlow", "42"):
+            return _record(42)
+        if (obj_type, sub_type) == ("flow", "self") and args == ("ExampleFlow",):
+            return {"flow_id": "ExampleFlow", "ts_epoch": 42000}
+        if (obj_type, sub_type) == ("step", "self") and args == (
+            "ExampleFlow",
+            "42",
+            "start",
+        ):
+            return {
+                "flow_id": "ExampleFlow",
+                "run_number": 42,
+                "step_name": "start",
+                "ts_epoch": 42000,
+            }
+        return None
+
+    monkeypatch.setattr(client_core, "current_metadata", MissingGlobalProvider)
+    monkeypatch.setattr(ServiceMetadataProvider, "_INFO", None)
+    monkeypatch.setattr(
+        ServiceMetadataProvider, "compute_info", classmethod(lambda cls, v: v)
+    )
+    monkeypatch.setattr(
+        ServiceMetadataProvider, "get_object", classmethod(fake_service_get_object)
+    )
+
+    tr = TriggeredRun(
+        deployer=None,
+        content=json.dumps(
+            {
+                "metadata": "service@http://custom.meta:8080",
+                "pathspec": "ExampleFlow/42",
+                "name": "42",
+            }
+        ),
+    )
+
+    run = tr.wait_for_run(check_interval=0, timeout=1)
+
+    assert run.id == "42"
+    assert run._metaflow.metadata is ServiceMetadataProvider
+    assert run.parent._metaflow is run._metaflow
+    assert run["start"]._metaflow is run._metaflow

@@ -286,7 +286,11 @@ class MetaflowObject(object):
         # the namespace at the import time is problematic, since there
         # may be other modules that alter environment variables etc.
         # which may affect the namespace setting.
-        self._metaflow = Metaflow(_current_metadata) or _metaflow
+        self._metaflow = (
+            Metaflow(_current_metadata)
+            if _current_metadata
+            else (_metaflow or Metaflow())
+        )
         self._parent = _parent
         self._path_components = None
         self._attempt = attempt
@@ -783,7 +787,10 @@ class MetaflowObject(object):
             # the parent object is guaranteed to be in namespace.
             # Otherwise the check is moot for Flow since parent is singular.
             self._parent = _CLASSES[self._PARENT_CLASS](
-                parent_pathspec, attempt=attempt_to_pass, _namespace_check=False
+                parent_pathspec,
+                attempt=attempt_to_pass,
+                _namespace_check=False,
+                _metaflow=self._metaflow,
             )
         return self._parent
 

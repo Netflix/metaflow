@@ -211,7 +211,11 @@ class TriggeredRun(object):
         from metaflow import Run
 
         try:
-            return Run(self.pathspec, _namespace_check=False)
+            return Run(
+                self.pathspec,
+                _namespace_check=False,
+                _current_metadata=self.metadata_for_flow,
+            )
         except MetaflowNotFound:
             return None
 
