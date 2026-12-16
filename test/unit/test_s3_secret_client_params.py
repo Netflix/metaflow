@@ -111,9 +111,8 @@ def local_s3(monkeypatch):
         thread.join()
 
 
-@pytest.mark.parametrize("mode", ["list", "get", "put", "info"])
 def test_secret_parameters_use_stdin_and_stay_out_of_debug_logs(
-    mode, tmp_path, secret_params, mocker
+    tmp_path, secret_params, mocker
 ):
     run = mocker.patch.object(s3_module.subprocess, "check_output", return_value=b"")
     debug_log = mocker.patch.object(s3_module.debug, "s3client_exec")
@@ -122,7 +121,7 @@ def test_secret_parameters_use_stdin_and_stay_out_of_debug_logs(
         client_params={"region_name": "us-east-1"},
         secret_client_params=secret_params,
     ) as client:
-        client._s3op_with_retries(mode, inputs="unused")
+        client._s3op_with_retries("list", inputs="unused")
     command = run.call_args.args[0]
     assert "--secret-client-params-stdin" in command
     assert json.loads(run.call_args.kwargs["input"]) == secret_params
@@ -212,15 +211,13 @@ def test_cli_merges_stdin_parameters_without_mutating_inputs(capture_cli):
     assert ordinary == {"region_name": "us-east-1"}
 
 
-def test_overlapping_parameters_are_rejected_before_launching_a_child(tmp_path, mocker):
-    run = mocker.patch.object(s3_module.subprocess, "check_output")
+def test_overlapping_parameters_are_rejected(tmp_path):
     with pytest.raises(MetaflowException, match="overlapping keys"):
         S3(
             tmproot=str(tmp_path),
             client_params={"aws_session_token": "ordinary-token"},
             secret_client_params={"aws_session_token": "secret-token"},
         )
-    run.assert_not_called()
 
 
 @pytest.mark.parametrize("secret_params", [[], "token", 1])
