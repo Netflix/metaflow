@@ -512,11 +512,6 @@ class S3(object):
         If `run` is not specified, use this as the S3 prefix.
     encryption : str, optional, default None
         Server-side encryption to use when uploading objects to S3.
-    secret_client_params : dict, optional, default None
-        Additional boto3 client parameters whose values must not appear in
-        command-line arguments or Metaflow S3 debug logs. Passed to bulk
-        transfer subprocesses through stdin. Keys must not overlap with
-        `client_params` (or configured defaults when those are used).
     """
 
     TYPE = "s3"
@@ -534,7 +529,6 @@ class S3(object):
         run: Optional[Union[FlowSpec, "metaflow.Run"]] = None,
         s3root: Optional[str] = None,
         encryption: Optional[str] = S3_SERVER_SIDE_ENCRYPTION,
-        secret_client_params: Optional[Dict] = None,
         **kwargs
     ):
         if run:
@@ -577,7 +571,9 @@ class S3(object):
         self._s3_role = kwargs.get("role", None)
         self._s3_session_vars = kwargs.get("session_vars", None)
         self._s3_client_params = kwargs.get("client_params", None)
-        self._s3_secret_client_params = secret_client_params
+        # Sensitive boto3 client params passed to s3op subprocesses via stdin
+        # rather than argv; keys must not overlap with client_params/defaults.
+        self._s3_secret_client_params = kwargs.get("secret_client_params", None)
         merged_client_params = merge_client_params(
             self._s3_client_params, self._s3_secret_client_params
         )
