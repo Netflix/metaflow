@@ -1274,6 +1274,21 @@ class Task(MetaflowObject):
                 steps.append(node_name)
         return steps
 
+    @staticmethod
+    def _is_recursive_switch(graph_info, step_name):
+        step_info = graph_info["steps"][step_name]
+        return step_info["type"] == "split-switch" and step_name in step_info["next"]
+
+    def _matches_parent_step(self, pathspec, target_step, expected_iter=None):
+        task = Task(pathspec, _namespace_check=False, _metaflow=self._metaflow)
+        if expected_iter is not None:
+            return (
+                "_iteration_stack" in task
+                and task["_iteration_stack"].data == expected_iter
+            )
+        trans = task["_transition"].data if "_transition" in task else None
+        return trans is None or (trans[0] is not None and target_step in trans[0])
+
     @property
     def parent_task_pathspecs(self) -> Iterator[str]:
         """
@@ -1290,51 +1305,57 @@ class Task(MetaflowObject):
 
         # Get the parent steps
         steps = self._get_previous_steps(graph_info, step_name)
+        if not steps:
+            return  # No parent steps, yield nothing
+
         node_type = graph_info["steps"][step_name]["type"]
         metadata_key = "foreach-execution-path"
         current_path = metadata_dict.get(metadata_key)
 
-        if len(steps) > 1:
-            # Static join - use exact path matching
-            pattern = current_path or ".*"
-        else:
-            if not steps:
-                return  # No parent steps, yield nothing
-
-            if not current_path:
-                # Current task is not part of a foreach
-                # Pattern: ".*"
-                pattern = ".*"
+        expected_iter = None
+        if self._is_recursive_switch(graph_info, step_name):
+            iter_stack = (
+                self["_iteration_stack"].data if "_iteration_stack" in self else []
+            )
+            if iter_stack and iter_stack[-1] > 0:
+                steps = [step_name]
+                expected_iter = iter_stack[:-1] + [iter_stack[-1] - 1]
             else:
-                current_depth = len(current_path.split(","))
-                if node_type == "join":
-                    # Foreach join
-                    # (Current task, "A:10,B:13") and (Parent task, "A:10,B:13,C:21")
-                    # Pattern: "A:10,B:13,.*"
-                    pattern = f"{current_path},.*"
-                else:
-                    # Foreach split or linear step
-                    # Pattern: "A:10,B:13"
-                    parent_step_type = graph_info["steps"][steps[0]]["type"]
-                    target_depth = current_depth
-                    if (
-                        parent_step_type == "split-foreach"
-                        or parent_step_type == "split-parallel"
-                    ) and current_depth == 1:
-                        # (Current task, "A:10") and (Parent task, "")
-                        pattern = ".*"
-                    else:
-                        # (Current task, "A:10,B:13,C:21") and (Parent task, "A:10,B:13")
-                        # (Current task, "A:10,B:13") and (Parent task, "A:10,B:13")
-                        if (
-                            parent_step_type == "split-foreach"
-                            or parent_step_type == "split-parallel"
-                        ):
-                            target_depth = current_depth - 1
-                        pattern = ",".join(current_path.split(",")[:target_depth])
+                steps = [s for s in steps if s != step_name]
+                if not steps:
+                    return
 
-        for pathspec in self._get_matching_pathspecs(steps, metadata_key, pattern):
-            yield pathspec
+        is_foreach_join = node_type == "join" and any(
+            attrs.get("matching_join") == step_name
+            and attrs["type"] in ("split-foreach", "split-parallel")
+            for attrs in graph_info["steps"].values()
+        )
+
+        if not current_path:
+            pattern = ".*"
+        elif is_foreach_join:
+            # Foreach join: match inner split tasks under the outer foreach path.
+            pattern = f"{current_path},.*"
+        elif len(steps) == 1 and graph_info["steps"][steps[0]]["type"] in (
+            "split-foreach",
+            "split-parallel",
+        ):
+            parts = current_path.split(",")
+            # Entering a foreach body: drop one frame to match the split parent.
+            pattern = ".*" if len(parts) == 1 else ",".join(parts[:-1])
+        else:
+            pattern = current_path
+
+        for parent_step in steps:
+            parent_type = graph_info["steps"][parent_step]["type"]
+            needs_filter = expected_iter is not None or parent_type == "split-switch"
+            for pathspec in self._get_matching_pathspecs(
+                [parent_step], metadata_key, pattern
+            ):
+                if not needs_filter or self._matches_parent_step(
+                    pathspec, step_name, expected_iter
+                ):
+                    yield pathspec
 
     @property
     def child_task_pathspecs(self) -> Iterator[str]:

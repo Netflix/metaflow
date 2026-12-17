@@ -134,6 +134,21 @@ class FlowDataStore(object):
         List[TaskDataStore]
             Task datastores for all the tasks specified.
         """
+        if orig_flow_datastore is not None:
+            orig_datastores = orig_flow_datastore.get_task_datastores(
+                run_id,
+                steps=steps,
+                pathspecs=pathspecs,
+                attempt=attempt,
+                include_prior=include_prior,
+                mode=mode,
+                allow_not_done=allow_not_done,
+            )
+            return [
+                self._spin_task_datastore(ds, join_type, spin_artifacts)
+                for ds in orig_datastores
+            ]
+
         task_urls = []
         # Note: When `pathspecs` is specified, we avoid the potentially
         # eventually consistent `list_content` operation, and directly construct
@@ -174,6 +189,7 @@ class FlowDataStore(object):
             task_attempt_range = attempt_range
             if len(task_splits) == 5:
                 task_attempt_range = [int(task_splits[4])]
+                task_url = self._storage_impl.path_join(*task_splits[:4])
             for attempt in task_attempt_range:
                 for suffix in [
                     TaskDataStore.METADATA_DATA_SUFFIX,
@@ -254,6 +270,19 @@ class FlowDataStore(object):
             latest_to_fetch.sort(key=lambda v: position[v[1], v[2]])
         return list(itertools.starmap(self.get_task_datastore, latest_to_fetch))
 
+    def _spin_task_datastore(self, orig_datastore, join_type, spin_artifacts):
+        ds_spin_artifacts = spin_artifacts or {}
+        if join_type is not None:
+            ds_spin_artifacts = ds_spin_artifacts.get(orig_datastore.pathspec, {})
+        return SpinTaskDatastore(
+            self.flow_name,
+            orig_datastore.run_id,
+            orig_datastore.step_name,
+            orig_datastore.task_id,
+            orig_datastore,
+            ds_spin_artifacts,
+        )
+
     def get_task_datastore(
         self,
         run_id,
@@ -269,13 +298,6 @@ class FlowDataStore(object):
         persist=True,
     ):
         if orig_flow_datastore is not None:
-            # In spin step subprocess, use SpinTaskDatastore for accessing artifacts
-            if join_type is not None:
-                # If join_type is specified, we need to use the artifacts corresponding
-                # to that particular join index, specified by the parent task pathspec.
-                spin_artifacts = spin_artifacts.get(
-                    f"{run_id}/{step_name}/{task_id}", {}
-                )
             from_start(
                 "FlowDataStore: get_task_datastore for spin task for type %s %s metadata"
                 % (self.TYPE, "without" if data_metadata is None else "with")
@@ -292,14 +314,7 @@ class FlowDataStore(object):
                 persist=persist,
             )
 
-            return SpinTaskDatastore(
-                self.flow_name,
-                run_id,
-                step_name,
-                task_id,
-                orig_datastore,
-                spin_artifacts,
-            )
+            return self._spin_task_datastore(orig_datastore, join_type, spin_artifacts)
 
         cache_hit = False
         if (

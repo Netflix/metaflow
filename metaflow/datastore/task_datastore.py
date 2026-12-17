@@ -869,11 +869,22 @@ class TaskDataStore(object):
         # anything but records information about them). This is used to
         # propagate parameters between datastores without actually loading the
         # parameters as well as for merge_artifacts
+        spin_artifacts = getattr(origin, "spin_artifacts", None) or {}
+        spin_vars = []
+        transferred_vars = []
         for var in variables:
+            if var in spin_artifacts:
+                spin_vars.append((var, spin_artifacts[var]))
+                continue
             sha = origin._objects.get(var)
             if sha:
                 self._objects[var] = sha
                 self._info[var] = origin._info[var]
+                transferred_vars.append(var)
+        if spin_vars:
+            self.save_artifacts(spin_vars, len_hint=len(spin_vars))
+        if transferred_vars and hasattr(origin, "orig_datastore"):
+            self.transfer_artifacts(origin.orig_datastore, names=transferred_vars)
 
     @only_if_not_done
     @require_mode("w")
@@ -920,6 +931,10 @@ class TaskDataStore(object):
 
         # Transfer ONLY artifacts that aren't being overridden
         if hasattr(flow._datastore, "orig_datastore"):
+            for var, val in (flow._datastore.spin_artifacts or {}).items():
+                if var not in current_artifact_names:
+                    valid_artifacts.append((var, val))
+                    current_artifact_names.add(var)
             parent_artifacts = set(flow._datastore._objects.keys())
             unchanged_artifacts = parent_artifacts - current_artifact_names
             if unchanged_artifacts:
@@ -934,7 +949,7 @@ class TaskDataStore(object):
             # artifacts in memory simultaneously
             while valid_artifacts:
                 var, val = valid_artifacts.pop()
-                if not var.startswith("_") and var != "name":
+                if not var.startswith("_") and var != "name" and hasattr(flow, var):
                     # NOTE: Destructive mutation of the flow object. We keep
                     # around artifacts called 'name' and anything starting with
                     # '_' as they are used by the Metaflow runtime.

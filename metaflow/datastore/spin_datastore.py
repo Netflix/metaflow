@@ -2,6 +2,8 @@ from typing import Dict, Any
 from .task_datastore import TaskDataStore, require_mode
 from ..metaflow_profile import from_start
 
+_SPIN_ARTIFACT = object()
+
 
 class SpinTaskDatastore(object):
     def __init__(
@@ -39,7 +41,7 @@ class SpinTaskDatastore(object):
         self.step_name = step_name
         self.task_id = task_id
         self.orig_datastore = orig_datastore
-        self.spin_artifacts = spin_artifacts
+        self.spin_artifacts = spin_artifacts or {}
         self._task = None
 
         # Update _objects and _info in order to persist artifacts
@@ -71,10 +73,23 @@ class SpinTaskDatastore(object):
                     f"of the tasks for `{self.step_name}`."
                 ) from e
 
+    @property
+    def pathspec(self):
+        return self.orig_datastore.pathspec
+
+    @property
+    def pathspec_index(self):
+        return self.orig_datastore.pathspec_index
+
+    @require_mode(None)
+    def keys_for_artifacts(self, names):
+        return self.orig_datastore.keys_for_artifacts(names)
+
     @require_mode(None)
     def is_none(self, name):
-        val = self.__getitem__(name)
-        return val is None
+        if name in self.spin_artifacts:
+            return self.spin_artifacts[name] is None
+        return self.orig_datastore.is_none(name)
 
     @require_mode(None)
     def __contains__(self, name):
@@ -86,6 +101,7 @@ class SpinTaskDatastore(object):
 
     @require_mode(None)
     def items(self):
-        if self._objects:
-            return self._objects.items()
-        return {}
+        merged = dict(self._objects) if self._objects else {}
+        for k, v in self.spin_artifacts.items():
+            merged[k] = (_SPIN_ARTIFACT, v)
+        return merged.items()
