@@ -1286,6 +1286,11 @@ class EventsTimeline(UserComponent):
                         f"Artifact, JSONViewer, YAMLViewer. Got {type(payload).__name__}"
                     )
 
+        # Copy the caller's dicts so later mutations (including reusing the
+        # same dict across updates) do not change events already recorded.
+        event_data = dict(event_data)
+        payloads = dict(payloads) if payloads is not None else {}
+
         # Add timestamp if not provided
         if "timestamp" not in event_data:
             event_data["timestamp"] = time.time()
@@ -1293,7 +1298,7 @@ class EventsTimeline(UserComponent):
         # Create event object with metadata and payloads
         event = {
             "metadata": event_data,
-            "payloads": payloads or {},
+            "payloads": payloads,
             "event_id": f"event_{self._total_events_count}",
             "received_at": time.time(),
         }
