@@ -1,4 +1,6 @@
+from hashlib import sha1
 from typing import Dict, Any
+from .exceptions import DataException, UnpicklableArtifactException
 from .task_datastore import TaskDataStore, require_mode
 from ..metaflow_profile import from_start
 
@@ -99,9 +101,20 @@ class SpinTaskDatastore(object):
         except KeyError:
             return False
 
+    def _spin_artifact_sha(self, name, val):
+        if hasattr(self.orig_datastore, "_serialize_artifact"):
+            try:
+                blob, _ = self.orig_datastore._serialize_artifact(name, val)
+                if isinstance(blob, str):
+                    blob = blob.encode("utf-8")
+                return sha1(blob).hexdigest()
+            except (UnpicklableArtifactException, DataException):
+                pass
+        return (_SPIN_ARTIFACT, id(val))
+
     @require_mode(None)
     def items(self):
         merged = dict(self._objects) if self._objects else {}
         for k, v in self.spin_artifacts.items():
-            merged[k] = (_SPIN_ARTIFACT, v)
+            merged[k] = self._spin_artifact_sha(k, v)
         return merged.items()

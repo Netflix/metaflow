@@ -7,10 +7,21 @@ from metaflow.client import core as client_core
 from metaflow.client.core import Task
 from metaflow.datastore import FlowDataStore, SpinTaskDatastore, TaskDataStoreSet
 from metaflow.datastore.content_addressed_store import ContentAddressedStore
+from metaflow.exception import UnhandledInMergeArtifactsException
 from metaflow.plugins.datastores.local_storage import LocalStorage
 from metaflow.plugins.datastores.spin_storage import SpinStorage
 from metaflow.plugins.metadata_providers.local import LocalMetadataProvider
 from metaflow.task import MetaflowTask
+
+
+class _NoNeqValue:
+    """Picklable helper whose __ne__ fails if merge_artifacts compares raw values instead of SHAs."""
+
+    def __init__(self, vals):
+        self.vals = vals
+
+    def __ne__(self, other):
+        raise AssertionError("merge_artifacts compared raw values instead of SHAs")
 
 
 def _make_flow_datastore(tmp_path, storage_cls, flow_name="SpinTestFlow"):
@@ -39,6 +50,7 @@ def test_spin_datastore_is_none_items_keys_and_pathspecs(tmp_path):
         "1",
         {
             "kept": 10,
+            "same": "same_val",
             "null_orig": None,
             "_foreach_stack": [SimpleNamespace(index=2)],
             "_transition": (["join"], None),
@@ -51,7 +63,12 @@ def test_spin_datastore_is_none_items_keys_and_pathspecs(tmp_path):
         "step_a",
         "1",
         read_orig,
-        {"kept": 99, "spin_only": "hello", "spin_none": None},
+        {
+            "kept": 99,
+            "same": "same_val",
+            "spin_only": "hello",
+            "spin_none": None,
+        },
     )
 
     assert spin_ds.pathspec == "100/step_a/1"
@@ -68,12 +85,15 @@ def test_spin_datastore_is_none_items_keys_and_pathspecs(tmp_path):
     items_map = dict(spin_ds.items())
     assert set(items_map) == {
         "kept",
+        "same",
         "null_orig",
         "_foreach_stack",
         "spin_only",
         "spin_none",
     }
+    assert isinstance(items_map["kept"], str)
     assert items_map["kept"] != read_orig._objects["kept"]
+    assert items_map["same"] == read_orig._objects["same"]
     assert items_map["null_orig"] == read_orig._objects["null_orig"]
 
 
@@ -286,6 +306,172 @@ def test_spin_linear_persist_saves_unaccessed_spin_artifacts(tmp_path):
     assert persisted["x"] == 99
     assert persisted["unaccessed"] == 42
     assert persisted["kept"] == "ok"
+
+
+def test_spin_join_merge_matching_overrides(tmp_path):
+    orig_root = tmp_path / "orig"
+    spin_root = tmp_path / "spin"
+    orig_root.mkdir()
+    spin_root.mkdir()
+
+    orig_flow_ds = _make_flow_datastore(
+        orig_root, LocalStorage, flow_name="MatchJoinFlow"
+    )
+    spin_flow_ds = _make_flow_datastore(
+        spin_root, SpinStorage, flow_name="MatchJoinFlow"
+    )
+    _save_task_artifacts(
+        orig_flow_ds, "100", "a", "1", {"common": "shared", "_foreach_stack": []}
+    )
+    _save_task_artifacts(
+        orig_flow_ds, "100", "b", "2", {"common": "shared", "_foreach_stack": []}
+    )
+
+    class MatchJoinFlow(FlowSpec):
+        _current_step = "join"
+        _graph = {"join": SimpleNamespace(type="join")}
+
+        @step
+        def start(self):
+            self.next(self.a, self.b)
+
+        @step
+        def a(self):
+            self.next(self.join)
+
+        @step
+        def b(self):
+            self.next(self.join)
+
+        @step
+        def join(self, inputs):
+            self.next(self.end)
+
+        @step
+        def end(self):
+            pass
+
+    def _run_merge(spin_overrides, attempt):
+        spin_inputs = TaskDataStoreSet(
+            spin_flow_ds,
+            "100",
+            pathspecs=["100/a/1/0", "100/b/2/0"],
+            join_type="linear",
+            orig_flow_datastore=orig_flow_ds,
+            spin_artifacts=spin_overrides,
+        )
+        output = spin_flow_ds.get_task_datastore(
+            "200", "join", "10", attempt=attempt, mode="w", persist=True
+        )
+        output.init_task()
+        flow = MatchJoinFlow(use_cli=False)
+        flow._set_datastore(output)
+        flow._graph = MatchJoinFlow._graph
+        flow_a = MatchJoinFlow(use_cli=False)
+        flow_a._set_datastore(spin_inputs.get_with_pathspec("100/a/1"))
+        flow_b = MatchJoinFlow(use_cli=False)
+        flow_b._set_datastore(spin_inputs.get_with_pathspec("100/b/2"))
+        flow.merge_artifacts([flow_a, flow_b])
+        output.persist(flow)
+        output.done()
+        return spin_flow_ds.get_task_datastore(
+            "200", "join", "10", attempt=attempt, mode="r"
+        )
+
+    persisted = _run_merge(
+        {
+            # Override matches branch b's persisted value AND overrides both branches
+            # with separate instances whose __ne__ raises if raw values are compared.
+            "100/a/1": {"common": "shared", "custom": _NoNeqValue([1, 2])},
+            "100/b/2": {"custom": _NoNeqValue([1, 2])},
+        },
+        attempt=0,
+    )
+    assert persisted["common"] == "shared"
+    assert persisted["custom"].vals == [1, 2]
+
+    with pytest.raises(UnhandledInMergeArtifactsException):
+        _run_merge({"100/a/1": {"common": "diverged"}}, attempt=1)
+
+
+def test_spin_linear_persist_saves_parameter_override(tmp_path):
+    orig_root = tmp_path / "orig"
+    spin_root = tmp_path / "spin"
+    orig_root.mkdir()
+    spin_root.mkdir()
+
+    orig_flow_ds = _make_flow_datastore(
+        orig_root, LocalStorage, flow_name="ParamSpinFlow"
+    )
+    spin_flow_ds = _make_flow_datastore(
+        spin_root, SpinStorage, flow_name="ParamSpinFlow"
+    )
+    _save_task_artifacts(
+        orig_flow_ds,
+        "100",
+        "start",
+        "1",
+        {
+            "alpha": 0.1,
+            "beta": "orig_beta",
+            "CONST_VAL": "orig_const",
+            "x": 1,
+            "_graph_info": {"steps": {}},
+        },
+    )
+
+    class ParamSpinFlow(FlowSpec):
+        alpha = Parameter("alpha", default=0.1)
+        beta = Parameter("beta", default="orig_beta")
+        CONST_VAL = "orig_const"
+
+        @step
+        def start(self):
+            self.next(self.end)
+
+        @step
+        def end(self):
+            pass
+
+    ParamSpinFlow._process_config_decorators({}, process_configs=False)
+    inp = spin_flow_ds.get_task_datastore(
+        "100",
+        "start",
+        "1",
+        attempt=0,
+        orig_flow_datastore=orig_flow_ds,
+        spin_artifacts={"alpha": 0.99, "beta": "new_beta", "CONST_VAL": "new_const"},
+    )
+    flow = ParamSpinFlow(use_cli=False)
+    task = MetaflowTask(
+        flow,
+        spin_flow_ds,
+        metadata=None,
+        environment=None,
+        console_logger=lambda *a, **k: None,
+        event_logger=None,
+        monitor=None,
+        ubf_context=None,
+        orig_flow_datastore=orig_flow_ds,
+    )
+    flow._set_datastore(inp)
+    task._init_parameters(inp, passdown=False)
+    assert flow.alpha == 0.99
+    assert flow.CONST_VAL == "orig_const"
+    # Intentionally leave flow.beta unaccessed before persist().
+
+    output = spin_flow_ds.get_task_datastore(
+        "200", "end", "1", attempt=0, mode="w", persist=True
+    )
+    output.init_task()
+    output.persist(flow)
+    output.done()
+
+    persisted = spin_flow_ds.get_task_datastore("200", "end", "1", attempt=0, mode="r")
+    assert persisted["alpha"] == 0.99
+    assert persisted["beta"] == "new_beta"
+    assert persisted["CONST_VAL"] == "new_const"
+    assert persisted["x"] == 1
 
 
 def _setup_mock_task_graph(monkeypatch, graph_info, tasks):
@@ -566,7 +752,7 @@ class E2ESpinJoinAndSwitchFlow(FlowSpec):
 
     @step
     def end(self):
-        pass
+        self.seen_alpha = self.alpha
 
 
 if __name__ == "__main__":
@@ -583,8 +769,13 @@ def test_e2e_spin_nested_foreach_switch_join_and_recursive_switch(tmp_path):
         run = running.run
 
     inner_join_task = next(iter(run["inner_join"]))
+    first_parent = next(inner_join_task.parent_task_pathspecs).split("/", 1)[1]
+    join_artifacts = tmp_path / "join_artifacts.py"
+    join_artifacts.write_text(
+        f"ARTIFACTS = {{{first_parent!r}: {{'shared': 'from_start'}}}}\n"
+    )
     with Runner(str(flow_file), cwd=str(tmp_path), show_output=False).spin(
-        inner_join_task.pathspec, persist=True
+        inner_join_task.pathspec, artifacts_module=str(join_artifacts), persist=True
     ) as spin_join:
         assert spin_join.task["vals"].data == [0, 1, 2, 3, 4]
         assert spin_join.task["shared"].data == "from_start"
@@ -597,7 +788,11 @@ def test_e2e_spin_nested_foreach_switch_join_and_recursive_switch(tmp_path):
         assert spin_loop.task["count"].data == 2
 
     end_task = run["end"].task
+    end_artifacts = tmp_path / "end_artifacts.py"
+    end_artifacts.write_text("ARTIFACTS = {'alpha': 0.99}\n")
     with Runner(str(flow_file), cwd=str(tmp_path), show_output=False).spin(
-        end_task.pathspec, persist=True
+        end_task.pathspec, artifacts_module=str(end_artifacts), persist=True
     ) as spin_end:
         assert spin_end.task["count"].data == 2
+        assert spin_end.task["seen_alpha"].data == 0.99
+        assert spin_end.task["alpha"].data == 0.99
