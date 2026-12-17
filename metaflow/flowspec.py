@@ -856,8 +856,11 @@ class FlowSpec(metaclass=FlowSpecMeta):
             )
             raise MissingInMergeArtifactsException(msg, missing)
         # If things are resolved, we pass down the variables from the input datastores
+        vars_by_ds = {}
         for var, (inp, _) in to_merge.items():
-            self._datastore.passdown_partial(inp._datastore, [var])
+            vars_by_ds.setdefault(inp._datastore, []).append(var)
+        for ds, merged_vars in vars_by_ds.items():
+            self._datastore.passdown_partial(ds, merged_vars)
 
     def _validate_ubf_step(self, step_name):
         join_list = self._graph[step_name].out_funcs

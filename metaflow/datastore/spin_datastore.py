@@ -1,6 +1,10 @@
+from hashlib import sha1
 from typing import Dict, Any
+from .exceptions import DataException, UnpicklableArtifactException
 from .task_datastore import TaskDataStore, require_mode
 from ..metaflow_profile import from_start
+
+_SPIN_ARTIFACT = object()
 
 
 class SpinTaskDatastore(object):
@@ -39,7 +43,7 @@ class SpinTaskDatastore(object):
         self.step_name = step_name
         self.task_id = task_id
         self.orig_datastore = orig_datastore
-        self.spin_artifacts = spin_artifacts
+        self.spin_artifacts = spin_artifacts or {}
         self._task = None
 
         # Update _objects and _info in order to persist artifacts
@@ -71,10 +75,23 @@ class SpinTaskDatastore(object):
                     f"of the tasks for `{self.step_name}`."
                 ) from e
 
+    @property
+    def pathspec(self):
+        return self.orig_datastore.pathspec
+
+    @property
+    def pathspec_index(self):
+        return self.orig_datastore.pathspec_index
+
+    @require_mode(None)
+    def keys_for_artifacts(self, names):
+        return self.orig_datastore.keys_for_artifacts(names)
+
     @require_mode(None)
     def is_none(self, name):
-        val = self.__getitem__(name)
-        return val is None
+        if name in self.spin_artifacts:
+            return self.spin_artifacts[name] is None
+        return self.orig_datastore.is_none(name)
 
     @require_mode(None)
     def __contains__(self, name):
@@ -84,8 +101,20 @@ class SpinTaskDatastore(object):
         except KeyError:
             return False
 
+    def _spin_artifact_sha(self, name, val):
+        if hasattr(self.orig_datastore, "_serialize_artifact"):
+            try:
+                blob, _ = self.orig_datastore._serialize_artifact(name, val)
+                if isinstance(blob, str):
+                    blob = blob.encode("utf-8")
+                return sha1(blob).hexdigest()
+            except (UnpicklableArtifactException, DataException):
+                pass
+        return (_SPIN_ARTIFACT, id(val))
+
     @require_mode(None)
     def items(self):
-        if self._objects:
-            return self._objects.items()
-        return {}
+        merged = dict(self._objects) if self._objects else {}
+        for k, v in self.spin_artifacts.items():
+            merged[k] = self._spin_artifact_sha(k, v)
+        return merged.items()

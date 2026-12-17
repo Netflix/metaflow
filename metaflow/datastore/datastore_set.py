@@ -45,9 +45,14 @@ class TaskDataStoreSet(object):
 
             # prefetch artifacts and share them with all datastores
             # in this DatastoreSet
-            preloaded = dict(flow_datastore.ca_store.load_blobs(prefetch))
+            ca_store = (
+                orig_flow_datastore.ca_store
+                if orig_flow_datastore is not None
+                else flow_datastore.ca_store
+            )
+            preloaded = dict(ca_store.load_blobs(prefetch))
             cache = ImmutableBlobCache(preloaded)
-            flow_datastore.ca_store.set_blob_cache(cache)
+            ca_store.set_blob_cache(cache)
 
         self.pathspec_index_cache = {}
         self.pathspec_cache = {}
