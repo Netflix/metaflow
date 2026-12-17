@@ -30,6 +30,19 @@ GLIBC_VERSION = os.environ.get("CONDA_OVERRIDE_GLIBC", "2.38")
 _double_equal_match = re.compile("==(?=[<=>!~])")
 
 
+def _python_match_spec(python):
+    """Build the conda match spec for the environment Python version.
+
+    A version that already carries a comparison operator has to be passed through
+    the same normalization as the packages below: "@conda(python='>=3.11,<3.12')"
+    used to be written as "python==>=3.11,<3.12", which micromamba rejects. The
+    trailing "t" of a freethreaded build is not part of the version.
+    """
+    freethreaded = python.endswith("t")
+    version = python[:-1] if freethreaded else python
+    return _double_equal_match.sub("", "python==%s" % version), freethreaded
+
+
 class Micromamba(object):
     def __init__(self, logger=None, force_rebuild=False):
         # micromamba is a tiny version of the mamba package manager and comes with
@@ -132,11 +145,10 @@ class Micromamba(object):
                 version_string = "%s==%s" % (package, version)
                 cmd.append(_double_equal_match.sub("", version_string))
             if python:
-                if python.endswith("t"):
-                    cmd.append("python==%s" % python[:-1])
+                python_spec, freethreaded = _python_match_spec(python)
+                cmd.append(python_spec)
+                if freethreaded:
                     cmd.append("python-freethreading")
-                else:
-                    cmd.append("python==%s" % python)
             # TODO: Ensure a human readable message is returned when the environment
             #       can't be resolved for any and all reasons.
             solved_packages = [
