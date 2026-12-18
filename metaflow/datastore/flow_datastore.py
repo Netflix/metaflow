@@ -305,6 +305,7 @@ class FlowDataStore(object):
         if (
             self._metadata_cache is not None
             and data_metadata is None
+            and mode == "r"
             and attempt is not None
             and allow_not_done is False
         ):
@@ -336,8 +337,10 @@ class FlowDataStore(object):
         if (
             not cache_hit
             and self._metadata_cache is not None
+            and mode == "r"
             and allow_not_done is False
             and attempt is not None
+            and getattr(task_datastore, "_has_done_metadata", False)
         ):
             self._metadata_cache.store_metadata(
                 run_id, step_name, task_id, attempt, task_datastore.ds_metadata
