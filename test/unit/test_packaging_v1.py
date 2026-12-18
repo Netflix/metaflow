@@ -131,6 +131,35 @@ def test_module_files_non_dist_submodule_uses_slash_parts(tmp_path, monkeypatch)
     }
 
 
+def test_module_files_local_submodule_shadowing_installed_distribution(
+    tmp_path, monkeypatch
+):
+    installed_root = tmp_path / "site_packages"
+    installed_sub = installed_root / "pkg" / "sub"
+    installed_sub.mkdir(parents=True)
+    (installed_sub / "__init__.py").write_text("INSTALLED = True\n")
+
+    local_sub = tmp_path / "local" / "pkg" / "sub"
+    local_sub.mkdir(parents=True)
+    (local_sub / "__init__.py").write_text("INSTALLED = False\n")
+    (local_sub / "local_mod.py").write_text("X = 1\n")
+
+    dist = _FakeDist("pkg-dist", installed_root, ["pkg/sub/__init__.py"])
+    monkeypatch.setattr(
+        "metaflow.packaging_sys.v1.modules_to_distributions", lambda: {"pkg": [dist]}
+    )
+    content = _make_v1(monkeypatch)
+    files = dict(content._module_files("pkg.sub", {local_sub.resolve().as_posix()}))
+    assert files == {
+        (local_sub / "__init__.py").resolve().as_posix(): os.path.join(
+            ".mf_code", "pkg", "sub", "__init__.py"
+        ),
+        (local_sub / "local_mod.py").resolve().as_posix(): os.path.join(
+            ".mf_code", "pkg", "sub", "local_mod.py"
+        ),
+    }
+
+
 def test_v1_archive_content_classification_and_filename_lookup(tmp_path, monkeypatch):
     module_member = ".mf_code/pkg/mod.py"
     code_member = ".mf_code/flow.py"
