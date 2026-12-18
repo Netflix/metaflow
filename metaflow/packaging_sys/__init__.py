@@ -764,24 +764,29 @@ class MetaflowCodeContentV1Base(MetaflowCodeContent, version_id=1):
         return None
 
     @classmethod
+    def _path_for_content(
+        cls,
+        mfcontent_info: Optional[Dict[str, Any]],
+        filename: str,
+        content_type: ContentType,
+        in_archive: bool,
+    ) -> str:
+        if content_type in (ContentType.CODE_CONTENT, ContentType.MODULE_CONTENT):
+            return cls._get_codefile_path(mfcontent_info, filename, in_archive)
+        if content_type == ContentType.OTHER_CONTENT:
+            return cls._get_otherfile_path(mfcontent_info, filename, in_archive)
+        raise ValueError(f"Invalid content type {content_type} for filename {filename}")
+
+    @classmethod
     def get_filename_impl(
         cls,
         mfcontent_info: Optional[Dict[str, Any]],
         filename: str,
         content_type: ContentType,
     ) -> Optional[str]:
-        if content_type == ContentType.CODE_CONTENT:
-            path_to_file = cls._get_codefile_path(
-                mfcontent_info, filename, in_archive=False
-            )
-        elif content_type in (ContentType.OTHER_CONTENT, ContentType.MODULE_CONTENT):
-            path_to_file = cls._get_otherfile_path(
-                mfcontent_info, filename, in_archive=False
-            )
-        else:
-            raise ValueError(
-                f"Invalid content type {content_type} for filename {filename}"
-            )
+        path_to_file = cls._path_for_content(
+            mfcontent_info, filename, content_type, in_archive=False
+        )
         if os.path.isfile(path_to_file):
             return path_to_file
         return None
@@ -837,18 +842,9 @@ class MetaflowCodeContentV1Base(MetaflowCodeContent, version_id=1):
         content_type: ContentType,
         packaging_backend: Type[PackagingBackend] = TarPackagingBackend,
     ) -> str:
-        if content_type == ContentType.CODE_CONTENT:
-            path_to_file = cls._get_codefile_path(
-                mfcontent_info, filename, in_archive=False
-            )
-        elif content_type in (ContentType.OTHER_CONTENT, ContentType.MODULE_CONTENT):
-            path_to_file = cls._get_otherfile_path(
-                mfcontent_info, filename, in_archive=False
-            )
-        else:
-            raise ValueError(
-                f"Invalid content type {content_type} for filename {filename}"
-            )
+        path_to_file = cls._path_for_content(
+            mfcontent_info, filename, content_type, in_archive=True
+        )
         if packaging_backend.cls_has_member(archive, path_to_file):
             # The file is present in the archive
             return path_to_file
@@ -862,23 +858,21 @@ class MetaflowCodeContentV1Base(MetaflowCodeContent, version_id=1):
         content_types: Optional[int] = None,
         packaging_backend: Type[PackagingBackend] = TarPackagingBackend,
     ) -> List[Any]:
+        if content_types is None:
+            content_types = ContentType.ALL_CONTENT.value
         to_return = []
-        module_content = set(mfcontent_info.get("module_files", []))
-        for member in packaging_backend.cls_list_members(archive):
+        module_content = set((mfcontent_info or {}).get("module_files", []))
+        for member in packaging_backend.cls_list_members(archive) or []:
             filename = packaging_backend.cls_member_name(member)
-            if filename.startswith(cls._other_dir) and (
-                content_types & ContentType.OTHER_CONTENT.value
+            if (
+                filename == MFCONTENT_MARKER
+                or filename == cls._other_dir
+                or filename.startswith(cls._other_dir + "/")
             ):
-                to_return.append(member)
-            elif filename.startswith(cls._code_dir):
-                # Special case for marker which is a other content even if in code.
-                if filename == MFCONTENT_MARKER:
-                    if content_types & ContentType.OTHER_CONTENT.value:
-                        to_return.append(member)
-                    else:
-                        continue
-                # Here it is either module or code
-                if os.path.join(cls._code_dir, filename) in module_content:
+                if content_types & ContentType.OTHER_CONTENT.value:
+                    to_return.append(member)
+            elif filename == cls._code_dir or filename.startswith(cls._code_dir + "/"):
+                if filename in module_content:
                     if content_types & ContentType.MODULE_CONTENT.value:
                         to_return.append(member)
                 elif content_types & ContentType.CODE_CONTENT.value:
