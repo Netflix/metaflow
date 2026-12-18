@@ -266,15 +266,16 @@ class MetaflowCodeContentV1(MetaflowCodeContentV1Base):
         """
         name = module.__name__
         debug.package_exec(f"Adding module {name} to the MF content")
-        # If the module is a single file, we handle this here by looking at __file__
-        # which will point to the single file. If it is an actual module, __path__
-        # will contain the path(s) to the module
-        if hasattr(module, "__file__") and module.__file__:
-            root_paths = [Path(module.__file__).resolve().as_posix()]
-        else:
+        # Regular and namespace packages expose __path__ /
+        # submodule_search_locations; check those before __file__ so regular
+        # packages include their full directory rather than only __init__.py.
+        search_locations = getattr(module, "__path__", None)
+        if not search_locations and getattr(module, "__spec__", None) is not None:
+            search_locations = module.__spec__.submodule_search_locations
+        if search_locations:
             root_paths = []
             seen_path_values = set()
-            new_paths = module.__spec__.submodule_search_locations
+            new_paths = list(search_locations)
             while new_paths:
                 paths = new_paths
                 new_paths = []
@@ -310,6 +311,10 @@ class MetaflowCodeContentV1(MetaflowCodeContentV1Base):
                             except ImportError:
                                 continue
                     seen_path_values.add(p)
+        elif hasattr(module, "__file__") and module.__file__:
+            root_paths = [Path(module.__file__).resolve().as_posix()]
+        else:
+            root_paths = []
         self._modules[name] = _ModuleInfo(
             name,
             set(root_paths),
@@ -437,9 +442,14 @@ class MetaflowCodeContentV1(MetaflowCodeContentV1Base):
             "    Looking for distributions for module %s in %s" % (name, paths)
         )
         paths = set(paths)  # Do not modify external paths
+        orig_paths = set(paths)
+        discarded_paths = set()
         has_init = False
-        distributions = modules_to_distributions().get(name)
         prefix_parts = tuple(name.split("."))
+        dist_map = modules_to_distributions()
+        distributions = list(dist_map.get(name) or ())
+        if prefix_parts[0] != name:
+            distributions.extend(dist_map.get(prefix_parts[0]) or ())
 
         seen_distributions = set()
         if distributions:
@@ -450,21 +460,10 @@ class MetaflowCodeContentV1(MetaflowCodeContentV1Base):
                 # For some reason, sometimes the same distribution appears twice. We
                 # don't need to process twice.
                 seen_distributions.add(dist_name)
-                debug.package_exec(
-                    "    Including distribution '%s' for module '%s'"
-                    % (dist_name, name)
+                dist_root = (
+                    Path(dist.locate_file("/".join(prefix_parts))).resolve().as_posix()
                 )
-                dist_root = str(dist.locate_file(name))
                 has_file_in_root = False
-                if dist_name not in self._distmetainfo:
-                    # Possible that a distribution contributes to multiple modules
-                    self._distmetainfo[dist_name] = {
-                        # We can add more if needed but these are likely the most
-                        # useful (captures, name, version, etc and files which can
-                        # be used to find non-python files in the distribution).
-                        "METADATA": dist.read_text("METADATA") or "",
-                        "RECORD": dist.read_text("RECORD") or "",
-                    }
                 for file in dist.files or []:
                     # Skip files that do not belong to this module (distribution may
                     # provide multiple modules)
@@ -474,12 +473,15 @@ class MetaflowCodeContentV1(MetaflowCodeContentV1Base):
                         or str(file).startswith("__editable__")
                     ):
                         continue
-                    if file.parts[len(prefix_parts)] == "__init__.py":
+                    if (
+                        len(file.parts) > len(prefix_parts)
+                        and file.parts[len(prefix_parts)] == "__init__.py"
+                    ):
                         has_init = True
                     has_file_in_root = True
                     # At this point, we know that we are seeing actual files in the
                     # dist_root so we make sure it is as expected
-                    if dist_root not in paths:
+                    if dist_root not in orig_paths:
                         # This is an error because it means that this distribution is
                         # not contributing to the module.
                         raise RuntimeError(
@@ -487,11 +489,29 @@ class MetaflowCodeContentV1(MetaflowCodeContentV1Base):
                             "expected (got '%s' when expected one of %s)"
                             % (dist.metadata["Name"], name, dist_root, paths)
                         )
+                    if dist_name not in self._distmetainfo:
+                        debug.package_exec(
+                            "    Including distribution '%s' for module '%s'"
+                            % (dist_name, name)
+                        )
+                        # Possible that a distribution contributes to multiple modules
+                        self._distmetainfo[dist_name] = {
+                            # We can add more if needed but these are likely the most
+                            # useful (captures, name, version, etc and files which can
+                            # be used to find non-python files in the distribution).
+                            "METADATA": dist.read_text("METADATA") or "",
+                            "RECORD": dist.read_text("RECORD") or "",
+                        }
                     yield str(
                         dist.locate_file(file).resolve().as_posix()
-                    ), os.path.join(self._code_dir, *prefix_parts, *file.parts[1:])
+                    ), os.path.join(
+                        self._code_dir,
+                        *prefix_parts,
+                        *file.parts[len(prefix_parts) :],
+                    )
                 if has_file_in_root:
-                    paths.discard(dist_root)
+                    discarded_paths.add(dist_root)
+        paths -= discarded_paths
 
         # Now if there are more paths left in paths, it means there is a non-distribution
         # component to this package which we also include.
@@ -516,7 +536,7 @@ class MetaflowCodeContentV1(MetaflowCodeContentV1Base):
                             has_init = True
                         yield os.path.join(root, file), os.path.join(
                             self._code_dir,
-                            name,
+                            *prefix_parts,
                             rel_path,
                         )
         # We now include an empty __init__.py file to close the module and prevent
