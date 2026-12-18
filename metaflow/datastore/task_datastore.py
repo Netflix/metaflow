@@ -157,6 +157,7 @@ class TaskDataStore(object):
         self._serializers_override = None
 
         self._is_done_set = False
+        self._has_done_metadata = False
 
         # If the mode is 'write', we initialize things to empty
         if self._mode == "w":
@@ -200,6 +201,7 @@ class TaskDataStore(object):
                 if self.has_metadata(self.METADATA_DONE_SUFFIX):
                     data_obj = self.load_metadata([self.METADATA_DATA_SUFFIX])
                     data_obj = data_obj[self.METADATA_DATA_SUFFIX]
+                    self._has_done_metadata = data_obj is not None
                 elif self._attempt is None or not allow_not_done:
                     raise DataException(
                         "No completed attempts of the task was found for task '%s'"
@@ -209,6 +211,9 @@ class TaskDataStore(object):
                 if data_obj is not None:
                     self._objects = data_obj.get("objects", {})
                     self._info = data_obj.get("info", {})
+                else:
+                    self._objects = {}
+                    self._info = {}
         elif self._mode == "d":
             self._objects = {}
             self._info = {}
