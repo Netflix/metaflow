@@ -160,6 +160,26 @@ def test_module_files_local_submodule_shadowing_installed_distribution(
     }
 
 
+def test_module_files_single_file_installed_module_preserves_dist_metadata(
+    tmp_path, monkeypatch
+):
+    site_packages = tmp_path / "site_packages"
+    site_packages.mkdir()
+    mod_file = site_packages / "singlemod.py"
+    mod_file.write_text("X = 1\n")
+
+    dist = _FakeDist("singlemod-dist", site_packages, ["singlemod.py"])
+    monkeypatch.setattr(
+        "metaflow.packaging_sys.v1.modules_to_distributions",
+        lambda: {"singlemod": [dist]},
+    )
+    content = _make_v1(monkeypatch)
+    mod_posix = mod_file.resolve().as_posix()
+    files = dict(content._module_files("singlemod", {mod_posix}))
+    assert files == {mod_posix: os.path.join(".mf_code", "singlemod.py")}
+    assert "singlemod-dist" in content._distmetainfo
+
+
 def test_v1_archive_content_classification_and_filename_lookup(tmp_path, monkeypatch):
     module_member = ".mf_code/pkg/mod.py"
     code_member = ".mf_code/flow.py"

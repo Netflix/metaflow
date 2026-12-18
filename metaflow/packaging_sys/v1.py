@@ -471,7 +471,7 @@ class MetaflowCodeContentV1(MetaflowCodeContentV1Base):
                     .resolve()
                     .as_posix()
                 )
-                if dist_root not in paths:
+                if dist_root not in paths and f"{dist_root}.py" not in paths:
                     continue
                 has_file_in_root = False
                 if dist_name not in self._distmetainfo:
