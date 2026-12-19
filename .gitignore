@@ -38,3 +38,6 @@ stubs/version.py
 
 # claude code
 .claude/
+
+# Virtual environments
+venv/
