@@ -45,56 +45,63 @@ class MulticoreException(Exception):
 _A = TypeVar("_A")
 _R = TypeVar("_R")
 
-# How long to wait for a child to exit after SIGTERM before sending SIGKILL.
-_TERMINATE_GRACE_SECONDS = 1.0
+# How long to wait for children to exit after SIGTERM (and again after SIGKILL)
+_TERMINATE_GRACE_SECONDS = 5
 
 
-def _remove_quietly(path: str) -> None:
+def _remove_file(path: str) -> None:
+    # Cleanup must never mask the exception that triggered it.
     try:
         os.remove(path)
     except OSError:
         pass
 
 
-def _reap(pid: int, block: bool) -> bool:
-    # Returns True once the child is gone (reaped or already reaped elsewhere).
-    try:
-        done, _ = os.waitpid(pid, 0 if block else os.WNOHANG)
-    except ChildProcessError:
-        return True
-    return bool(done)
-
-
-def _terminate_children(children: List[Tuple[int, str]]) -> None:
-    """
-    Stop and reap every child in `children` ((pid, output_file) pairs) and
-    remove its temporary result file. The results of these children are no
-    longer wanted, so they are terminated rather than waited for.
-    """
-    for pid, _ in children:
+def _signal_children(pids: Iterable[int], sig: int) -> None:
+    for pid in pids:
         try:
-            os.kill(pid, signal.SIGTERM)
+            os.kill(pid, sig)
         except OSError:
-            pass  # already exited (it is reaped below)
-
-    deadline = time.time() + _TERMINATE_GRACE_SECONDS
-    remaining = [pid for pid, _ in children]
-    while remaining and time.time() < deadline:
-        remaining = [pid for pid in remaining if not _reap(pid, block=False)]
-        if remaining:
-            time.sleep(0.01)
-
-    # Anything that ignored SIGTERM (or installed a handler that did not exit)
-    # gets SIGKILL, which cannot be caught.
-    for pid in remaining:
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except OSError:
+            # Already gone
             pass
-        _reap(pid, block=True)
 
-    for _, output_file in children:
-        _remove_quietly(output_file)
+
+def _reap_children(pids: Iterable[int], deadline: float) -> set:
+    """
+    Reap the given children until all are gone or `deadline` (a
+    time.monotonic() value) passes. Returns the pids still running.
+    """
+    pending = set(pids)
+    while pending:
+        for pid in list(pending):
+            try:
+                done, _ = os.waitpid(pid, os.WNOHANG)
+            except ChildProcessError:
+                # Already reaped elsewhere
+                done = pid
+            if done:
+                pending.discard(pid)
+        if not pending or time.monotonic() >= deadline:
+            break
+        time.sleep(0.01)
+    return pending
+
+
+def _terminate_children(
+    children: Iterable[Tuple[int, str]],
+    grace_period: float = _TERMINATE_GRACE_SECONDS,
+) -> None:
+    """
+    Stop and reap all outstanding children: SIGTERM first, then SIGKILL for
+    any that outlive the grace period. Deadlines use time.monotonic() so that
+    wall-clock adjustments cannot shorten or extend the grace period.
+    """
+    pending = {pid for pid, _ in children}
+    _signal_children(pending, signal.SIGTERM)
+    pending = _reap_children(pending, time.monotonic() + grace_period)
+    if pending:
+        _signal_children(pending, signal.SIGKILL)
+        _reap_children(pending, time.monotonic() + grace_period)
 
 
 def _spawn(
@@ -103,14 +110,15 @@ def _spawn(
     with NamedTemporaryFile(prefix="parallel_map_", dir=dir, delete=False) as tmpfile:
         output_file = tmpfile.name
 
-    # Make sure stdout and stderr are flushed before forking,
-    # or else we may print multiple copies of the same output
-    sys.stderr.flush()
-    sys.stdout.flush()
     try:
+        # Make sure stdout and stderr are flushed before forking,
+        # or else we may print multiple copies of the same output
+        sys.stderr.flush()
+        sys.stdout.flush()
         pid = os.fork()
     except BaseException:
-        _remove_quietly(output_file)
+        # No child exists to own the temp file, so remove it here
+        _remove_file(output_file)
         raise
     if pid:
         return pid, output_file
@@ -168,11 +176,7 @@ def parallel_imap_unordered(
         max_parallel = cpu_count()
 
     args_iter = iter(iterable)
-    # (pid, output_file) of every child that has been started and not yet
-    # collected. Kept up to date so that the `finally` below can always clean
-    # up exactly the children that are still outstanding.
-    pids: List[Tuple[int, str]] = []
-
+    pids = []
     try:
         for arg in islice(args_iter, max_parallel):
             pids.append(_spawn(func, arg, dir))
@@ -188,28 +192,36 @@ def parallel_imap_unordered(
                 time.sleep(0.1)  # Wait a bit before re-checking
                 continue
 
-            # The child has been reaped, so it is no longer in `pids`; its
-            # result file must be removed here, whether or not it holds a result.
+            # This child is reaped and no longer in `pids`, so its output
+            # file must be removed here on every path (success, failure,
+            # or the consumer closing the generator while suspended).
             try:
                 if exit_code:
                     raise MulticoreException("Child failed")
+
                 with open(output_file, "rb") as f:
                     result = pickle.load(f)
+                try:
+                    yield result
+                finally:
+                    # Drop our reference before resuming so a large result
+                    # is not kept alive (or inherited by forked children)
+                    del result
             finally:
-                _remove_quietly(output_file)
-
-            yield result
+                _remove_file(output_file)
 
             arg = list(islice(args_iter, 1))
             if arg:
                 pids.insert(0, _spawn(func, arg[0], dir))
     finally:
-        # Reached on normal completion (pids is empty, nothing to do), when a
-        # child fails, when the consumer closes or garbage-collects the
-        # generator, and on KeyboardInterrupt: stop and reap whatever is still
-        # running and remove its temporary file.
-        if pids:
+        # Normal completion leaves `pids` empty and this a no-op. On a child
+        # failure, an exception, or generator close, stop and reap whatever
+        # is still running and remove its temp file.
+        try:
             _terminate_children(pids)
+        finally:
+            for _, output_file in pids:
+                _remove_file(output_file)
 
 
 def parallel_map(
