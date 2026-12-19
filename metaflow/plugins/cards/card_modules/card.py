@@ -95,7 +95,7 @@ class MetaflowCard(object):
         str
             Card contents as an HTML string.
         """
-        return NotImplementedError()
+        raise NotImplementedError()
 
     # FIXME document
     def render_runtime(self, task, data):
