@@ -484,7 +484,12 @@ def update_card(mf_card, mode, task, data, timeout_value=None):
                 "runtime_data",
                 property(fget=lambda _, data=data: data),
             )
-            output = _add_token_html(mf_card.render(task))
+            try:
+                output = _add_token_html(mf_card.render(task))
+            except NotImplementedError as e:
+                raise NotImplementedError(
+                    "Card of type %s does not implement `render`" % mf_card.type
+                ) from e
             return CardRenderInfo(
                 mode=mode,
                 is_implemented=True,
