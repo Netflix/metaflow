@@ -436,13 +436,12 @@ def start(
             )
         # We get the name of the parameters we need to load from the datastore -- these
         # are accessed using the *variable* name and not necessarily the *parameter* name
-        config_var_names = []
-        config_param_names = []
-        for name, param in ctx.obj.flow._get_parameters():
-            if not param.IS_CONFIG_PARAMETER:
-                continue
-            config_var_names.append(name)
-            config_param_names.append(param.name)
+        config_params = [
+            (name, param)
+            for name, param in ctx.obj.flow._get_parameters()
+            if param.IS_CONFIG_PARAMETER
+        ]
+        config_var_names = [name for name, _ in config_params]
 
         # We just need a task datastore that will be thrown away -- we do this so
         # we don't have to create the logger, monitor, etc.
@@ -464,10 +463,12 @@ def start(
         }
         ctx.obj.flow._flow_state[FlowStateItems.CONFIGS].clear()
         d = ctx.obj.flow._flow_state[FlowStateItems.CONFIGS]
-        for param_name, var_name in zip(config_param_names, config_var_names):
+        config_options = {}
+        for var_name, param in config_params:
             val = param_ds[var_name]
-            debug.userconf_exec("Loaded config %s as: %s" % (param_name, val))
-            d[param_name] = (val, config_plain_flags[param_name])
+            debug.userconf_exec("Loaded config %s as: %s" % (param.name, val))
+            d[param.name] = (val, config_plain_flags[param.name])
+            config_options[param.name] = param.load_parameter(val)
 
     elif getattr(ctx.obj, "delayed_config_exception", None):
         # If we are not doing a resume, any exception we had parsing configs needs to

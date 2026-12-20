@@ -392,7 +392,7 @@ class FlowSpec(metaclass=FlowSpecMeta):
             if not param.IS_CONFIG_PARAMETER:
                 continue
             # Note that a config with no default and not required will be None
-            val = config_options.get(param.name.replace("-", "_").lower())
+            val = config_options.get(param.name)
             if isinstance(val, DelayedEvaluationParameter):
                 val = val()
             # We store the value as well so that in _set_constants, we don't try
