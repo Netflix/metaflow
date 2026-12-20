@@ -24,17 +24,23 @@ SUPPORTED_PYTHON_CLASSIFIERS = [
 ]
 
 
+def _has_setuptools() -> bool:
+    return importlib.util.find_spec("setuptools") is not None
+
+
 def _has_bdist_wheel() -> bool:
-    return (
-        importlib.util.find_spec("wheel") is not None
-        or importlib.util.find_spec("setuptools.command.bdist_wheel") is not None
-    )
+    if importlib.util.find_spec("wheel") is not None:
+        return True
+    if not _has_setuptools():
+        return False
+    return importlib.util.find_spec("setuptools.command.bdist_wheel") is not None
 
 
 def _parse_metadata(raw_text: str):
     return Parser().parsestr(raw_text)
 
 
+@pytest.mark.skipif(not _has_setuptools(), reason="setuptools not installed")
 def test_setup_egg_info_declares_python_requires_and_classifiers(tmp_path):
     egg_base = tmp_path / "egg"
     egg_base.mkdir()
@@ -120,10 +126,17 @@ def test_built_wheel_advertises_python3_only_tags(tmp_path):
     assert metadata.get("Requires-Python") == ">=3.7.0"
 
 
+@pytest.mark.skipif(not _has_setuptools(), reason="setuptools not installed")
 def test_stubs_setup_egg_info_declares_python_requires_and_classifiers(tmp_path):
     stubs_dir = tmp_path / "stubs"
-    shutil.copytree(REPO_ROOT / "stubs", stubs_dir)
-    (stubs_dir / "metaflow-stubs").mkdir()
+    shutil.copytree(
+        REPO_ROOT / "stubs",
+        stubs_dir,
+        ignore=shutil.ignore_patterns(
+            "build", "dist", "*.egg-info", "metaflow-stubs", "version.py"
+        ),
+    )
+    (stubs_dir / "metaflow-stubs").mkdir(exist_ok=True)
     metaflow_dir = tmp_path / "metaflow"
     metaflow_dir.mkdir()
     shutil.copy2(REPO_ROOT / "metaflow" / "version.py", metaflow_dir / "version.py")
