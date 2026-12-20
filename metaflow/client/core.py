@@ -971,10 +971,51 @@ class MetaflowCode(object):
         str
             Name of the Python file containing the FlowSpec
         """
+        
         return self._info["script"]
 
+    @property
+    def repo_url(self) -> Optional[str]:
+        """Git repository URL (HTTPS format) if available."""
+        return self._info.get("repo_url")
+
+    @property
+    def git_branch(self) -> Optional[str]:
+        """Git branch name at packaging time if available."""
+        return self._info.get("branch_name")
+
+    @property
+    def git_commit(self) -> Optional[str]:
+        """Full git commit SHA at packaging time if available."""
+        return self._info.get("commit_sha")
+
+    @property
+    def is_dirty(self) -> Optional[bool]:
+        """Whether the git working tree had uncommitted changes at packaging time."""
+        return self._info.get("has_uncommitted_changes")
+
+    def describe(self) -> str:
+        """Human-readable multi-line summary with all git info."""
+        if self.is_dirty is True:
+            status = "dirty"
+        elif self.is_dirty is False:
+            status = "clean"
+        else:
+            status = "unknown"
+
+        return "\n".join(
+            [
+                f"Code package: {self.script_name}",
+                f"Path: {self.path}",
+                f"Git commit: {self.git_commit}",
+                f"Git branch: {self.git_branch}",
+                f"Repository: {self.repo_url}",
+                f"Working tree: {status}",
+            ]
+        )
+
     def __str__(self):
-        return "<MetaflowCode: %s>" % self._info["script"]
+        return self.describe()
 
 
 class DataArtifact(MetaflowObject):
