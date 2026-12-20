@@ -1015,7 +1015,7 @@ class MetaflowCode(object):
         )
 
     def __str__(self):
-        return self.describe
+        return self.describe()
 
 
 class DataArtifact(MetaflowObject):
