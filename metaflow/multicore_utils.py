@@ -1,5 +1,6 @@
 import sys
 import os
+import signal
 import traceback
 from itertools import islice
 from tempfile import NamedTemporaryFile
@@ -114,27 +115,53 @@ def parallel_imap_unordered(
     args_iter = iter(iterable)
     pids = [_spawn(func, arg, dir) for arg in islice(args_iter, max_parallel)]
 
-    while pids:
-        for idx, pid_info in enumerate(pids):
-            pid, output_file = pid_info
-            pid, exit_code = os.waitpid(pid, os.WNOHANG)
-            if pid:
-                pids.pop(idx)
-                break
-        else:
-            time.sleep(0.1)  # Wait a bit before re-checking
-            continue
+    def cleanup(pids_to_clean):
+        # Stop any children that are still running and remove all temporary
+        # result files, including those of children that already exited.
+        for pid, _ in pids_to_clean:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        for pid, output_file in pids_to_clean:
+            try:
+                os.waitpid(pid, 0)
+            except ChildProcessError:
+                pass
+            try:
+                os.remove(output_file)
+            except FileNotFoundError:
+                pass
 
-        if exit_code:
-            raise MulticoreException("Child failed")
+    try:
+        while pids:
+            for idx, pid_info in enumerate(pids):
+                pid, output_file = pid_info
+                pid, exit_code = os.waitpid(pid, os.WNOHANG)
+                if pid:
+                    pids.pop(idx)
+                    break
+            else:
+                time.sleep(0.1)  # Wait a bit before re-checking
+                continue
 
-        with open(output_file, "rb") as f:
-            yield pickle.load(f)
-        os.remove(output_file)
+            if exit_code:
+                try:
+                    os.remove(output_file)
+                except FileNotFoundError:
+                    pass
+                raise MulticoreException("Child failed")
 
-        arg = list(islice(args_iter, 1))
-        if arg:
-            pids.insert(0, _spawn(func, arg[0], dir))
+            with open(output_file, "rb") as f:
+                result = pickle.load(f)
+            os.remove(output_file)
+            yield result
+
+            arg = list(islice(args_iter, 1))
+            if arg:
+                pids.insert(0, _spawn(func, arg[0], dir))
+    finally:
+        cleanup(pids)
 
 
 def parallel_map(
