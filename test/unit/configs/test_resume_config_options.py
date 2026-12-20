@@ -1,10 +1,26 @@
 from unittest.mock import MagicMock
 
+import pytest
+
 from metaflow import Config, FlowMutator, FlowSpec, step
 from metaflow.cli import start
 from metaflow.flowspec import FlowStateItems
 from metaflow.parameters import flow_context
 from metaflow.user_configs.config_parameters import ConfigValue
+from metaflow.user_decorators.user_flow_decorator import FlowMutatorMeta
+
+
+@pytest.fixture(autouse=True)
+def _restore_mutator_registry():
+    before_modules = set(FlowMutatorMeta._import_modules)
+    before_decos = set(FlowMutatorMeta._all_registered_decorators.get_unique_prefixes())
+    yield
+    FlowMutatorMeta._import_modules.intersection_update(before_modules)
+    for name in (
+        set(FlowMutatorMeta._all_registered_decorators.get_unique_prefixes())
+        - before_decos
+    ):
+        FlowMutatorMeta._all_registered_decorators.remove(name)
 
 
 def test_process_config_decorators_uses_exact_config_name():
@@ -81,6 +97,12 @@ def test_resume_rebuilds_config_options_from_origin_run(monkeypatch):
     monkeypatch.setattr(
         "metaflow.cli.TaskDataStoreSet", lambda *a, **k: [origin_param_ds]
     )
+    monkeypatch.setattr("metaflow.cli.cli_args", MagicMock())
+    monkeypatch.setattr("metaflow.cli.system_context", MagicMock())
+    monkeypatch.setattr("metaflow.cli._system_logger", MagicMock())
+    monkeypatch.setattr("metaflow.cli._system_monitor", MagicMock())
+    monkeypatch.setattr("metaflow.cli.current", MagicMock())
+    monkeypatch.setattr("metaflow.cli.parameters", MagicMock())
     monkeypatch.setattr("metaflow.cli.resolve_identity", lambda: "tester")
     monkeypatch.setattr("metaflow.cli.DATASTORES", [MagicMock(TYPE="local")])
     monkeypatch.setattr("metaflow.cli.ENVIRONMENTS", [MagicMock(TYPE="local")])
