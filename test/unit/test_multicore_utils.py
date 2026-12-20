@@ -20,11 +20,9 @@ def _is_running(pid):
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
-    try:
-        reaped_pid, _ = os.waitpid(pid, os.WNOHANG)
-    except ChildProcessError:
-        return False
-    return reaped_pid == 0
+    with pytest.raises(ChildProcessError):
+        os.waitpid(pid, os.WNOHANG)
+    return False
 
 
 def _read_pids(pid_file, expected):
@@ -44,6 +42,15 @@ def _sleep_task(arg):
     _record_pid(pid_file)
     time.sleep(delay)
     return delay
+
+
+def _raise_on_load():
+    raise RuntimeError("unpickle failed")
+
+
+class _BadUnpickle:
+    def __reduce__(self):
+        return (_raise_on_load, ())
 
 
 def test_parallel_map():
@@ -88,6 +95,7 @@ def test_parallel_imap_unordered_cleans_up_on_child_failure(tmp_path):
         pid_file_arg, fail = arg
         _record_pid(pid_file_arg)
         if fail:
+            _read_pids(pid_file_arg, 2)
             raise ValueError("boom")
         time.sleep(30)
         return fail
@@ -105,3 +113,39 @@ def test_parallel_imap_unordered_cleans_up_on_child_failure(tmp_path):
     assert list(work_dir.glob("parallel_map_*")) == []
     for pid in pids:
         assert not _is_running(pid)
+
+
+def test_parallel_imap_unordered_cleans_up_on_startup_error(tmp_path):
+    pid_file = str(tmp_path / "pids")
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+
+    def args():
+        yield (pid_file, 30)
+        _read_pids(pid_file, 1)
+        raise RuntimeError("boom")
+
+    with pytest.raises(RuntimeError, match="boom"):
+        list(
+            parallel_imap_unordered(
+                _sleep_task, args(), max_parallel=2, dir=str(work_dir)
+            )
+        )
+
+    pids = _read_pids(pid_file, 1)
+    assert list(work_dir.glob("parallel_map_*")) == []
+    for pid in pids:
+        assert not _is_running(pid)
+
+
+def test_parallel_imap_unordered_cleans_up_on_load_failure(tmp_path):
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+
+    gen = parallel_imap_unordered(
+        lambda _: _BadUnpickle(), [None], max_parallel=1, dir=str(work_dir)
+    )
+    with pytest.raises(RuntimeError, match="unpickle failed"):
+        next(gen)
+
+    assert list(work_dir.glob("parallel_map_*")) == []

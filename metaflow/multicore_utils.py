@@ -113,7 +113,7 @@ def parallel_imap_unordered(
         max_parallel = cpu_count()
 
     args_iter = iter(iterable)
-    pids = [_spawn(func, arg, dir) for arg in islice(args_iter, max_parallel)]
+    pids = []
 
     def cleanup(pids_to_clean):
         # Stop any children that are still running and remove all temporary
@@ -134,6 +134,9 @@ def parallel_imap_unordered(
                 pass
 
     try:
+        for arg in islice(args_iter, max_parallel):
+            pids.append(_spawn(func, arg, dir))
+
         while pids:
             for idx, pid_info in enumerate(pids):
                 pid, output_file = pid_info
@@ -152,9 +155,14 @@ def parallel_imap_unordered(
                     pass
                 raise MulticoreException("Child failed")
 
-            with open(output_file, "rb") as f:
-                result = pickle.load(f)
-            os.remove(output_file)
+            try:
+                with open(output_file, "rb") as f:
+                    result = pickle.load(f)
+            finally:
+                try:
+                    os.remove(output_file)
+                except FileNotFoundError:
+                    pass
             yield result
 
             arg = list(islice(args_iter, 1))
