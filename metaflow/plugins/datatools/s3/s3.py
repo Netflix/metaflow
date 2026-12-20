@@ -80,6 +80,133 @@ TEST_INJECT_RETRYABLE_FAILURES = int(
 )
 
 
+_REDACTED = "<REDACTED>"
+
+
+def _redact_s3_session_vars_value(raw_value: str) -> str:
+    """
+    Redact values inside a serialized ``--s3sessionvars`` argument.
+
+    Parameters
+    ----------
+    raw_value : str
+        Raw JSON string passed after ``--s3sessionvars``.
+
+    Returns
+    -------
+    str
+        JSON string with keys preserved and values replaced by ``<REDACTED>``,
+        or ``<REDACTED>`` if the value is not a JSON object.
+    """
+    try:
+        parsed = json.loads(raw_value)
+    except (ValueError, TypeError):
+        return _REDACTED
+    if isinstance(parsed, dict):
+        return json.dumps({k: _REDACTED for k in parsed})
+    return _REDACTED
+
+
+def _redact_s3_cmdline(cmdline: List[str]) -> List[str]:
+    """
+    Return a copy of an ``s3op`` command line with ``--s3sessionvars`` redacted.
+
+    Parameters
+    ----------
+    cmdline : list of str
+        Command line arguments to sanitize.
+
+    Returns
+    -------
+    list of str
+        New list with sensitive ``--s3sessionvars`` values replaced.
+    """
+    redacted: List[str] = []
+    i = 0
+    while i < len(cmdline):
+        token = cmdline[i]
+        if token == "--s3sessionvars" and i + 1 < len(cmdline):
+            redacted.append(token)
+            redacted.append(_redact_s3_session_vars_value(cmdline[i + 1]))
+            i += 2
+        elif token.startswith("--s3sessionvars="):
+            raw_value = token.split("=", 1)[1]
+            redacted.append(
+                "--s3sessionvars=%s" % _redact_s3_session_vars_value(raw_value)
+            )
+            i += 1
+        else:
+            redacted.append(token)
+            i += 1
+    return redacted
+
+
+_SENSITIVE_SESSION_VAR_KEYWORDS = (
+    "secret",
+    "token",
+    "key",
+    "password",
+    "passwd",
+    "credential",
+    "auth",
+)
+_MIN_REDACTED_VALUE_LEN = 4
+
+
+def _is_sensitive_session_var_key(key: object) -> bool:
+    if not isinstance(key, str):
+        return False
+    lowered = key.lower()
+    return any(word in lowered for word in _SENSITIVE_SESSION_VAR_KEYWORDS)
+
+
+def _collect_sensitive_strings(obj: object, sensitive: bool, out: set) -> None:
+    if isinstance(obj, dict):
+        for key, value in obj.items():
+            _collect_sensitive_strings(
+                value, sensitive or _is_sensitive_session_var_key(key), out
+            )
+    elif isinstance(obj, (list, tuple)):
+        for item in obj:
+            _collect_sensitive_strings(item, sensitive, out)
+    elif sensitive and isinstance(obj, str) and len(obj) >= _MIN_REDACTED_VALUE_LEN:
+        out.add(obj)
+        out.add(json.dumps(obj)[1:-1])
+        out.add(repr(obj)[1:-1])
+
+
+def _redact_session_vars_from_text(text: str, session_vars: Optional[Dict]) -> str:
+    """
+    Replace serialized session variable payloads and sensitive string values in text.
+
+    Parameters
+    ----------
+    text : str
+        Error or log text to sanitize.
+    session_vars : dict or None
+        Session variables supplied to the S3 client.
+
+    Returns
+    -------
+    str
+        Sanitized text with matching payloads and sensitive values replaced
+        by ``<REDACTED>``.
+    """
+    if not text or not isinstance(session_vars, dict) or not session_vars:
+        return text
+    candidates = {
+        json.dumps(session_vars),
+        json.dumps(session_vars, separators=(",", ":")),
+        repr(session_vars),
+    }
+    _collect_sensitive_strings(session_vars, False, candidates)
+    sanitized = text
+    for secret in sorted(candidates, key=len, reverse=True):
+        if secret:
+            sanitized = sanitized.replace(secret, _REDACTED)
+    return sanitized
+
+
 def ensure_unicode(x):
     return None if x is None else to_unicode(x)
 
@@ -1708,7 +1835,7 @@ class S3(object):
                                 # retries
                                 inject_failures = min(90, int(inject_failures * 1.5))
                     try:
-                        debug.s3client_exec(cmdline + addl_cmdline)
+                        debug.s3client_exec(_redact_s3_cmdline(cmdline + addl_cmdline))
                         # Run the operation.
                         env = os.environ.copy()
                         tracing.inject_tracing_vars(env)
@@ -1772,7 +1899,10 @@ class S3(object):
                         # These failures are not retried. We write to err_out and return
                         # it along with the error code; the error will be raised after the retry loop.
                         stderr.seek(0)
-                        err_out = stderr.read().decode("utf-8", errors="replace")
+                        err_out = _redact_session_vars_from_text(
+                            stderr.read().decode("utf-8", errors="replace"),
+                            self._s3_session_vars,
+                        )
                         stderr.seek(0)
                         # Update the successful lines before returning the error
                         ok_lines = ex.stdout.splitlines()
