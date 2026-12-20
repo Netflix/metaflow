@@ -982,17 +982,17 @@ class MetaflowCode(object):
     @property
     def git_branch(self) -> Optional[str]:
         """Git branch name at packaging time if available."""
-        return self._info.get("git_branch")
+        return self._info.get("branch_name")
 
     @property
     def git_commit(self) -> Optional[str]:
         """Full git commit SHA at packaging time if available."""
-        return self._info.get("git_commit")
+        return self._info.get("commit_sha")
 
     @property
     def is_dirty(self) -> Optional[bool]:
         """Whether the git working tree had uncommitted changes at packaging time."""
-        return self._info.get("is_dirty")
+        return self._info.get("has_uncommitted_changes")
 
     def describe(self) -> str:
         """Human-readable multi-line summary with all git info."""
