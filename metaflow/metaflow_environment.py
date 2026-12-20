@@ -226,7 +226,11 @@ class MetaflowEnvironment(object):
                 "mkdir metaflow",
                 "cd metaflow",
                 "mkdir .metaflow",  # mute local datastore creation log
-                "i=0; while [ $i -le 5 ]; do "
+                # The whole list is joined with '&&' and run as one shell line.
+                # A ';' here would re-open the chain, so a failed setup step
+                # above would fall through to the loop with $i unset and print
+                # "[: -le: unary operator expected" instead of the real error.
+                "i=0 && while [ $i -le 5 ]; do "
                 "mflog 'Downloading code package...'; "
                 + self._get_download_code_package_cmd(code_package_url, datastore_type)
                 + " && mflog 'Code package downloaded.' && break; "
