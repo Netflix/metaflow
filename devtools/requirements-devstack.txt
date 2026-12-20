@@ -7,3 +7,4 @@ pytest-mock
 pytest-rerunfailures
 pytest-timeout
 pytest-xdist
+setuptools

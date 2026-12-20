@@ -39,7 +39,6 @@ setup(
         "Operating System :: MacOS :: MacOS X",
         "Operating System :: POSIX :: Linux",
         "Programming Language :: Python :: 3",
-        "Programming Language :: Python :: 3.6",
         "Programming Language :: Python :: 3.7",
         "Programming Language :: Python :: 3.8",
         "Programming Language :: Python :: 3.9",
@@ -47,6 +46,7 @@ setup(
         "Programming Language :: Python :: 3.11",
         "Programming Language :: Python :: 3.12",
         "Programming Language :: Python :: 3.13",
+        "Programming Language :: Python :: 3.14",
     ],
     project_urls={
         "Source": "https://github.com/Netflix/metaflow",
@@ -76,4 +76,5 @@ setup(
         "stubs": ["metaflow-stubs==%s" % version],
         "dev": read_dev_requirements(),
     },
+    python_requires=">=3.7.0",
 )
