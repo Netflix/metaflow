@@ -27,6 +27,7 @@ setup(
     include_package_data=True,
     name="metaflow",
     version=version,
+    python_requires=">=3.7.0",
     description="Metaflow: More AI and ML, Less Engineering",
     long_description=open("README.md").read(),
     long_description_content_type="text/markdown",
