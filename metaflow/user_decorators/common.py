@@ -40,8 +40,26 @@ class ClassPath_Trie:
             self.insert(classpath_name, value)
 
     def insert(self, classpath_name: str, value: type):
+        components = list(reversed(classpath_name.split(".")))
+        existing = self.root
+        for c in components:
+            existing = existing.children.get(c)
+            if existing is None:
+                break
+        if existing is not None and existing.value is not None:
+            old_value = existing.value
+            if self._value_to_node.get(old_value) is existing:
+                del self._value_to_node[old_value]
+            existing.value = value
+            self._value_to_node[value] = existing
+            cur = existing
+            while cur is not None:
+                if cur.end_value is old_value:
+                    cur.end_value = value
+                cur = cur.parent
+            return
+
         node = self.root
-        components = reversed(classpath_name.split("."))
         for c in components:
             node = node.children.setdefault(c, _TrieNode(node, c))
             node.traverse(value)
