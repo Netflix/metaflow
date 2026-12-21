@@ -214,10 +214,6 @@ def get_inspect_param_obj(p: Union[click.Argument, click.Option], kind: str):
     )
 
 
-# Cache to store already loaded modules
-loaded_modules = {}
-
-
 def extract_flow_class_from_file(flow_file: str) -> FlowSpec:
     if not os.path.exists(flow_file):
         raise FileNotFoundError("Flow file not present at '%s'" % flow_file)
@@ -234,16 +230,12 @@ def extract_flow_class_from_file(flow_file: str) -> FlowSpec:
         # Get module name from the file path
         module_name = os.path.splitext(os.path.basename(flow_file))[0]
 
-        # Check if the module has already been loaded
-        if flow_file in loaded_modules:
-            module = loaded_modules[flow_file]
-        else:
-            # Load the module if it's not already loaded
-            spec = importlib.util.spec_from_file_location(module_name, flow_file)
-            module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
-            # Cache the loaded module
-            loaded_modules[flow_file] = module
+        # Always load a fresh module so repeated Runner/Deployer invocations
+        # do not reuse mutated FlowSpec state (e.g., _configs_processed, configs,
+        # parameters, or mutator side effects).
+        spec = importlib.util.spec_from_file_location(module_name, flow_file)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
 
         classes = inspect.getmembers(
             module, lambda x: inspect.isclass(x) or isinstance(x, FlowMutator)
