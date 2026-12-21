@@ -1,4 +1,5 @@
 from typing import Dict, Optional, List, Tuple
+from weakref import WeakKeyDictionary
 
 
 class _TrieNode:
@@ -31,7 +32,7 @@ class ClassPath_Trie:
     def __init__(self):
         self.root = _TrieNode(None, None)
         self.inited = False
-        self._value_to_node = {}  # type: Dict[type, _TrieNode]
+        self._value_to_node = WeakKeyDictionary()  # type: Dict[type, _TrieNode]
 
     def init(self, initial_nodes: Optional[List[Tuple[str, type]]] = None):
         # We need to do this so we can delay import of STEP_DECORATORS
@@ -40,8 +41,24 @@ class ClassPath_Trie:
             self.insert(classpath_name, value)
 
     def insert(self, classpath_name: str, value: type):
+        components = list(reversed(classpath_name.split(".")))
+        existing = self.root
+        for c in components:
+            existing = existing.children.get(c)
+            if existing is None:
+                break
+        if existing is not None and existing.value is not None:
+            old_value = existing.value
+            existing.value = value
+            self._value_to_node[value] = existing
+            cur = existing
+            while cur is not None:
+                if cur.end_value is old_value:
+                    cur.end_value = value
+                cur = cur.parent
+            return
+
         node = self.root
-        components = reversed(classpath_name.split("."))
         for c in components:
             node = node.children.setdefault(c, _TrieNode(node, c))
             node.traverse(value)
@@ -104,11 +121,12 @@ class ClassPath_Trie:
 
     def unique_prefix_for_type(self, value: type) -> Optional[str]:
         node = self._value_to_node.get(value, None)
-        if node is None:
+        if node is None or node.value is None:
             return None
+        target = node.value
         components = []
         while node:
-            if node.end_value == value:
+            if node.end_value is target:
                 components = []
             if node.component is not None:
                 components.append(node.component)
