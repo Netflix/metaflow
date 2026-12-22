@@ -1267,7 +1267,7 @@ class NativeRuntime(object):
             matching_split = self._graph[self._graph[next_step].split_parents[-1]]
             _, foreach_stack, iteration_stack = task.finished_id
 
-            direct_parents = set(self._graph[next_step].in_funcs)
+            direct_parents = self._graph[next_step].in_funcs
 
             # next step is a foreach join
             if matching_split.type == "foreach":
@@ -1284,8 +1284,8 @@ class NativeRuntime(object):
                         lambda x: x is not None,
                         [
                             self._finished.get((p, s, iteration_stack))
-                            for p in direct_parents
                             for s in siblings(foreach_stack)
+                            for p in direct_parents
                         ],
                     )
                 )
