@@ -10,6 +10,7 @@ from metaflow.extension_support.plugins import (
 # Add new CLI commands here
 CLIS_DESC = [
     ("package", ".package_cli.cli"),
+    ("diagnose", ".diagnose_cli.cli"),
     ("step-functions", ".aws.step_functions.step_functions_cli.cli"),
     ("airflow", ".airflow.airflow_cli.cli"),
     ("argo-workflows", ".argo.argo_workflows_cli.cli"),

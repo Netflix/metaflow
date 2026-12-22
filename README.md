@@ -19,6 +19,10 @@ Metaflow provides a simple and friendly pythonic [API](https://docs.metaflow.org
 
 For full documentation, check out our [API Reference](https://docs.metaflow.org/api) or see our [Release Notes](https://github.com/Netflix/metaflow/releases) for the latest features and improvements.
 
+For a failed local run, use `python flow.py diagnose --run-id <run_id>` to
+generate a structured diagnostic report. See [Workflow diagnostics](docs/diagnostics.md)
+for supported categories and limitations.
+
 
 ## Getting started
 
