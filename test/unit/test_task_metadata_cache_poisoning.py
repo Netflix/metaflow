@@ -24,8 +24,8 @@ class _DictMetadataCache:
         self.entries[key] = metadata
 
 
-def _make_flow_datastore(tmp_path, cache):
-    LocalStorage.datastore_root = str(tmp_path / "datastore")
+def _make_flow_datastore(tmp_path, cache, monkeypatch):
+    monkeypatch.setattr(LocalStorage, "datastore_root", str(tmp_path / "datastore"))
     env = MetaflowEnvironment(_DummyFlow())
     fds = FlowDataStore(
         flow_name="TestFlow",
@@ -37,9 +37,9 @@ def _make_flow_datastore(tmp_path, cache):
     return fds
 
 
-def test_unstarted_attempt_does_not_poison_metadata_cache(tmp_path):
+def test_unstarted_attempt_does_not_poison_metadata_cache(tmp_path, monkeypatch):
     cache = _DictMetadataCache()
-    fds = _make_flow_datastore(tmp_path, cache)
+    fds = _make_flow_datastore(tmp_path, cache, monkeypatch)
 
     # Reading an unstarted explicit attempt must not cache empty metadata.
     early_ds = fds.get_task_datastore("1", "start", "1", attempt=0, mode="r")
@@ -54,7 +54,7 @@ def test_unstarted_attempt_does_not_poison_metadata_cache(tmp_path):
     writer.done()
     assert cache.store_calls == []
 
-    fresh_fds = _make_flow_datastore(tmp_path, cache)
+    fresh_fds = _make_flow_datastore(tmp_path, cache, monkeypatch)
     loaded_ds = fresh_fds.get_task_datastore("1", "start", "1", attempt=0, mode="r")
     assert loaded_ds["answer"] == 42
     assert len(cache.store_calls) == 1
@@ -63,9 +63,9 @@ def test_unstarted_attempt_does_not_poison_metadata_cache(tmp_path):
     assert "answer" in cached["objects"]
 
 
-def test_write_mode_and_caller_metadata_do_not_poison_cache(tmp_path):
+def test_write_mode_and_caller_metadata_do_not_poison_cache(tmp_path, monkeypatch):
     cache = _DictMetadataCache()
-    fds = _make_flow_datastore(tmp_path, cache)
+    fds = _make_flow_datastore(tmp_path, cache, monkeypatch)
 
     # Write mode with explicit attempt must neither read nor write metadata cache.
     fds.get_task_datastore("2", "start", "1", attempt=0, mode="w")
@@ -77,3 +77,22 @@ def test_write_mode_and_caller_metadata_do_not_poison_cache(tmp_path):
         "2", "start", "1", attempt=0, data_metadata=placeholder, mode="r"
     )
     assert cache.store_calls == []
+
+
+def test_bulk_get_task_datastores_populates_metadata_cache(tmp_path, monkeypatch):
+    cache = _DictMetadataCache()
+    fds = _make_flow_datastore(tmp_path, cache, monkeypatch)
+
+    writer = fds.get_task_datastore("3", "start", "1", attempt=0, mode="w")
+    writer.init_task()
+    writer.save_artifacts([("bulk", "ok")])
+    writer.done()
+
+    fresh_fds = _make_flow_datastore(tmp_path, cache, monkeypatch)
+    datastores = fresh_fds.get_task_datastores(run_id="3", steps=["start"])
+    assert len(datastores) == 1
+    assert datastores[0]["bulk"] == "ok"
+    assert len(cache.store_calls) == 1
+    cached = cache.load_metadata("3", "start", "1", 0)
+    assert cached is not None
+    assert "bulk" in cached["objects"]
