@@ -305,6 +305,7 @@ class FlowDataStore(object):
         if (
             self._metadata_cache is not None
             and data_metadata is None
+            and mode == "r"
             and attempt is not None
             and allow_not_done is False
         ):
@@ -331,13 +332,15 @@ class FlowDataStore(object):
             persist=persist,
         )
 
-        # Only persist in cache if it is non-changing (so done only) and we have
-        # a non-None attempt
+        # Only persist in cache if it is non-changing (done metadata loaded from
+        # storage in read mode) and we have a non-None attempt
         if (
             not cache_hit
             and self._metadata_cache is not None
+            and mode == "r"
             and allow_not_done is False
             and attempt is not None
+            and task_datastore._loaded_done_metadata
         ):
             self._metadata_cache.store_metadata(
                 run_id, step_name, task_id, attempt, task_datastore.ds_metadata
