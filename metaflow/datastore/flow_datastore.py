@@ -228,16 +228,19 @@ class FlowDataStore(object):
             )
         latest_to_fetch = [
             (
-                v[0],
-                v[1],
-                v[2],
-                v[3],
-                data_objs.get(v),
-                mode,
-                allow_not_done,
-                join_type,
-                orig_flow_datastore,
-                spin_artifacts,
+                (
+                    v[0],
+                    v[1],
+                    v[2],
+                    v[3],
+                    data_objs.get(v),
+                    mode,
+                    allow_not_done,
+                    join_type,
+                    orig_flow_datastore,
+                    spin_artifacts,
+                ),
+                v in done_attempts and v in data_objs,
             )
             for v in latest_to_fetch
         ]
@@ -251,8 +254,11 @@ class FlowDataStore(object):
                 (ps.split("/")[1], ps.split("/")[2]): i
                 for i, ps in enumerate(pathspecs)
             }
-            latest_to_fetch.sort(key=lambda v: position[v[1], v[2]])
-        return list(itertools.starmap(self.get_task_datastore, latest_to_fetch))
+            latest_to_fetch.sort(key=lambda item: position[item[0][1], item[0][2]])
+        return [
+            self.get_task_datastore(*args, _verified_done_metadata=verified_done)
+            for args, verified_done in latest_to_fetch
+        ]
 
     def get_task_datastore(
         self,
@@ -267,6 +273,7 @@ class FlowDataStore(object):
         orig_flow_datastore=None,
         spin_artifacts=None,
         persist=True,
+        _verified_done_metadata=False,
     ):
         if orig_flow_datastore is not None:
             # In spin step subprocess, use SpinTaskDatastore for accessing artifacts
@@ -290,6 +297,7 @@ class FlowDataStore(object):
                 mode=mode,
                 allow_not_done=allow_not_done,
                 persist=persist,
+                _verified_done_metadata=_verified_done_metadata,
             )
 
             return SpinTaskDatastore(
@@ -305,6 +313,7 @@ class FlowDataStore(object):
         if (
             self._metadata_cache is not None
             and data_metadata is None
+            and mode == "r"
             and attempt is not None
             and allow_not_done is False
         ):
@@ -331,13 +340,15 @@ class FlowDataStore(object):
             persist=persist,
         )
 
-        # Only persist in cache if it is non-changing (so done only) and we have
-        # a non-None attempt
+        # Only persist in cache if it is non-changing (done metadata verified from
+        # storage in read mode) and we have a non-None attempt
         if (
             not cache_hit
             and self._metadata_cache is not None
+            and mode == "r"
             and allow_not_done is False
             and attempt is not None
+            and (task_datastore._loaded_done_metadata or _verified_done_metadata)
         ):
             self._metadata_cache.store_metadata(
                 run_id, step_name, task_id, attempt, task_datastore.ds_metadata
