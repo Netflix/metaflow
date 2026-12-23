@@ -132,7 +132,7 @@ def test_wait_for_async_process_sleeps_instead_of_busy_waiting(
 
     card_creator._wait_for_async_processes_to_finish(CARD_UUID, async_timeout=0.02)
 
-    assert [c.args[0] for c in sleep.call_args_list] == [
+    assert [c[0][0] for c in sleep.call_args_list] == [
         pytest.approx(0.02),
         pytest.approx(0.01),
     ]
