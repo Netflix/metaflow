@@ -31,10 +31,10 @@ jobs:
       run: cd ./stubs && rm -rf metaflow-stubs/ && python -c "from metaflow.cmd.develop.stub_generator import StubGenerator; StubGenerator('./metaflow-stubs').write_out()" && cd -
     - name: Build metaflow package
       run: |
-        python3 setup.py sdist bdist_wheel --universal
+        python3 setup.py sdist bdist_wheel
     - name: Build metaflow-stubs package
       run: |
-        cd ./stubs && python3 setup.py sdist bdist_wheel --universal && cd -
+        cd ./stubs && python3 setup.py sdist bdist_wheel && cd -
     - name: Publish metaflow-stubs package
       uses: pypa/gh-action-pypi-publish@ed0c53931b1dc9bd32cbe73a98c7f6766f8a527e #v1.13.0
       with:
