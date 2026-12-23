@@ -6,6 +6,7 @@ import io
 import json
 import os
 import tarfile
+import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from functools import wraps
@@ -559,6 +560,11 @@ class CondaEnvironment(MetaflowEnvironment):
                 fcntl.flock(f, fcntl.LOCK_UN)
 
 
+_DOWNLOAD_TIMEOUT = (10, 60)  # (connect, read) seconds; read applies per socket read
+_SPOOL_MAX_SIZE = 1024 * 1024
+_CHUNK_SIZE = 64 * 1024
+
+
 class LazyOpen(BufferedIOBase):
     def __init__(self, filename, mode="rb", url=None):
         super().__init__()
@@ -566,7 +572,6 @@ class LazyOpen(BufferedIOBase):
         self.mode = mode
         self.url = url
         self._file = None
-        self._buffer = None
         self._position = 0
         self.requests = None
 
@@ -579,8 +584,7 @@ class LazyOpen(BufferedIOBase):
                     raise ValueError(
                         "LazyOpen doesn't support VCS url %s yet!" % self.url
                     )
-                self._buffer = self._download_to_buffer()
-                self._file = io.BytesIO(self._buffer)
+                self._file = self._download_to_buffer()
             else:
                 raise ValueError("Both filename and url are missing")
 
@@ -590,10 +594,21 @@ class LazyOpen(BufferedIOBase):
             import requests
 
             self.requests = requests
-        # TODO: Stream it in chunks?
-        response = self.requests.get(self.url, stream=True)
-        response.raise_for_status()
-        return response.content
+        response = self.requests.get(self.url, stream=True, timeout=_DOWNLOAD_TIMEOUT)
+        try:
+            response.raise_for_status()
+            tmp = tempfile.SpooledTemporaryFile(max_size=_SPOOL_MAX_SIZE)
+            try:
+                for chunk in response.iter_content(chunk_size=_CHUNK_SIZE):
+                    if chunk:
+                        tmp.write(chunk)
+                tmp.seek(0)
+                return tmp
+            except BaseException:
+                tmp.close()
+                raise
+        finally:
+            response.close()
 
     def readable(self):
         return "r" in self.mode
