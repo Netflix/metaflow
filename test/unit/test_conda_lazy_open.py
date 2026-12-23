@@ -2,6 +2,7 @@ import tempfile
 
 import pytest
 
+from metaflow.plugins.pypi import conda_environment as conda_environment_module
 from metaflow.plugins.pypi.conda_environment import _DOWNLOAD_TIMEOUT, LazyOpen
 
 
@@ -36,7 +37,9 @@ class _FakeRequests:
         return self._response
 
 
-def test_download_passes_timeout_and_stream():
+def test_download_passes_timeout_and_stream(monkeypatch, tmp_path):
+    monkeypatch.setattr(conda_environment_module, "ARTIFACT_LOCALROOT", str(tmp_path))
+    instances = _record_spooled_tempfiles(monkeypatch)
     fake_response = _FakeResponse([b"hello"])
     fake_requests = _FakeRequests(fake_response)
     lazy = LazyOpen(None, "rb", url="https://example.com/pkg.conda")
@@ -46,6 +49,8 @@ def test_download_passes_timeout_and_stream():
     assert fake_response.closed
     lazy.close()
 
+    assert len(instances) == 1
+    assert instances[0].init_kwargs.get("dir") == str(tmp_path)
     assert len(fake_requests.calls) == 1
     url, kwargs = fake_requests.calls[0]
     assert url == "https://example.com/pkg.conda"
@@ -79,6 +84,7 @@ def _record_spooled_tempfiles(monkeypatch):
     class _Recorder(base_cls):
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
+            self.init_kwargs = kwargs
             instances.append(self)
 
     monkeypatch.setattr(tempfile, "SpooledTemporaryFile", _Recorder)

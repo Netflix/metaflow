@@ -16,7 +16,7 @@ from urllib.parse import unquote, urlparse
 
 from metaflow.debug import debug
 from metaflow.exception import MetaflowException
-from metaflow.metaflow_config import get_pinned_conda_libs
+from metaflow.metaflow_config import ARTIFACT_LOCALROOT, get_pinned_conda_libs
 from metaflow.metaflow_environment import MetaflowEnvironment
 from metaflow.packaging_sys import ContentType
 
@@ -190,11 +190,15 @@ class CondaEnvironment(MetaflowEnvironment):
                     [result[0] for result in results],
                 )
             )
-            storage.save_bytes(
-                list_of_path_and_filehandle,
-                len_hint=len(list_of_path_and_filehandle),
-                overwrite=self._force_rebuild,
-            )
+            try:
+                storage.save_bytes(
+                    list_of_path_and_filehandle,
+                    len_hint=len(list_of_path_and_filehandle),
+                    overwrite=self._force_rebuild,
+                )
+            finally:
+                for _, handle in list_of_path_and_filehandle:
+                    handle.close()
             for id_, packages, _, platform in results:
                 if id_ in dirty:
                     self.write_to_environment_manifest([id_, platform, type_], packages)
@@ -597,7 +601,11 @@ class LazyOpen(BufferedIOBase):
         response = self.requests.get(self.url, stream=True, timeout=_DOWNLOAD_TIMEOUT)
         try:
             response.raise_for_status()
-            tmp = tempfile.SpooledTemporaryFile(max_size=_SPOOL_MAX_SIZE)
+            tmp = tempfile.SpooledTemporaryFile(
+                max_size=_SPOOL_MAX_SIZE,
+                dir=ARTIFACT_LOCALROOT,
+                prefix="metaflow.conda.download.",
+            )
             try:
                 for chunk in response.iter_content(chunk_size=_CHUNK_SIZE):
                     if chunk:
