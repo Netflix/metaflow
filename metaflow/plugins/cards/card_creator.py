@@ -127,15 +127,15 @@ class CardCreator:
         if len(component_strings) > 0:
             # note that we can't delete temporary files here when calling the subprocess
             # async due to a race condition. The subprocess must delete them
-            components_file = tempfile.NamedTemporaryFile(
+            with tempfile.NamedTemporaryFile(
                 "w", suffix=".json", delete=False
-            )
-            json.dump(component_strings, components_file)
-            components_file.seek(0)
+            ) as components_file:
+                json.dump(component_strings, components_file)
         if data is not None:
-            data_file = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
-            json.dump(data, data_file)
-            data_file.seek(0)
+            with tempfile.NamedTemporaryFile(
+                "w", suffix=".json", delete=False
+            ) as data_file:
+                json.dump(data, data_file)
 
         executable = sys.executable
         cmd = [
@@ -197,10 +197,12 @@ class CardCreator:
     def _wait_for_async_processes_to_finish(self, card_uuid, async_timeout):
         _async_proc, _async_started = CardProcessManager._get_card_process(card_uuid)
         while _async_proc is not None and _async_proc.poll() is None:
-            if time.monotonic() - _async_started > async_timeout:
+            remaining = async_timeout - (time.monotonic() - _async_started)
+            if remaining <= 0:
                 # This means the process has crossed the timeout and we need to kill it.
                 CardProcessManager._remove_card_process(card_uuid)
                 break
+            time.sleep(min(0.05, remaining))
 
     def _run_command(self, cmd, card_uuid, env, wait=True, timeout=None):
         fail = False
