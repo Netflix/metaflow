@@ -114,3 +114,77 @@ def test_async_run_replaces_timed_out_process(mocker, card_creator, running_proc
     )
     process, _ = CardProcessManager._get_card_process(CARD_UUID)
     assert process is replacement_process
+
+
+def test_wait_for_async_process_sleeps_instead_of_busy_waiting(
+    mocker, card_creator, running_process
+):
+    mocker.patch(
+        "metaflow.plugins.cards.card_creator.time.monotonic", return_value=100.0
+    )
+    CardProcessManager._register_card_process(CARD_UUID, running_process)
+    running_process.poll.side_effect = [None, None, 0]
+    mocker.patch(
+        "metaflow.plugins.cards.card_creator.time.monotonic",
+        side_effect=[100.0, 100.01],
+    )
+    sleep = mocker.patch("metaflow.plugins.cards.card_creator.time.sleep")
+
+    card_creator._wait_for_async_processes_to_finish(CARD_UUID, async_timeout=0.02)
+
+    assert [c.args[0] for c in sleep.call_args_list] == [
+        pytest.approx(0.02),
+        pytest.approx(0.01),
+    ]
+    running_process.kill.assert_not_called()
+
+
+def test_run_cards_subprocess_closes_temp_files_before_spawn(mocker, card_creator):
+    import os
+    import tempfile
+
+    created = []
+    real_ntf = tempfile.NamedTemporaryFile
+
+    def tracking_ntf(*args, **kwargs):
+        f = real_ntf(*args, **kwargs)
+        created.append(f)
+        return f
+
+    mocker.patch(
+        "metaflow.plugins.cards.card_creator.tempfile.NamedTemporaryFile",
+        side_effect=tracking_ntf,
+    )
+
+    def check_closed(cmd, *args, **kwargs):
+        assert len(created) == 2
+        assert all(f.closed for f in created)
+        return b"", False
+
+    run_cmd = mocker.patch.object(
+        card_creator, "_run_command", side_effect=check_closed
+    )
+
+    try:
+        card_creator._run_cards_subprocess(
+            card_uuid=CARD_UUID,
+            user_set_card_id=None,
+            mode="render",
+            runspec="run/step/task",
+            decorator_attributes={
+                "type": "blank",
+                "timeout": None,
+                "save_errors": False,
+            },
+            card_options={},
+            component_strings=["<p>hi</p>"],
+            logger=lambda *args, **kwargs: None,
+            data={"k": "v"},
+            sync=True,
+        )
+    finally:
+        for f in created:
+            if os.path.exists(f.name):
+                os.remove(f.name)
+
+    run_cmd.assert_called_once()
