@@ -1,7 +1,14 @@
+import builtins
+from concurrent.futures import Future
 import tempfile
 
 import pytest
 
+from metaflow.plugins.datastores import azure_storage as azure_storage_mod
+from metaflow.plugins.datastores import gs_storage as gs_storage_mod
+from metaflow.plugins.datastores.azure_storage import AzureStorage
+from metaflow.plugins.datastores.gs_storage import GSStorage
+from metaflow.plugins.pypi import conda_environment as conda_environment_module
 from metaflow.plugins.pypi.conda_environment import _DOWNLOAD_TIMEOUT, LazyOpen
 
 
@@ -36,7 +43,8 @@ class _FakeRequests:
         return self._response
 
 
-def test_download_passes_timeout_and_stream(monkeypatch):
+def test_download_passes_timeout_and_stream(monkeypatch, tmp_path):
+    monkeypatch.setattr(conda_environment_module, "ARTIFACT_LOCALROOT", str(tmp_path))
     instances = _record_spooled_tempfiles(monkeypatch)
     fake_response = _FakeResponse([b"hello"])
     fake_requests = _FakeRequests(fake_response)
@@ -48,7 +56,7 @@ def test_download_passes_timeout_and_stream(monkeypatch):
     lazy.close()
 
     assert len(instances) == 1
-    assert instances[0].init_kwargs.get("dir") is None
+    assert instances[0].init_kwargs.get("dir") == str(tmp_path)
     assert instances[0].init_kwargs.get("prefix") == "metaflow.conda.download."
     assert len(fake_requests.calls) == 1
     url, kwargs = fake_requests.calls[0]
@@ -149,3 +157,49 @@ def test_close_and_git_url_error():
     vcs_lazy = LazyOpen(None, "rb", url="git+https://example.com/repo.git")
     with pytest.raises(ValueError):
         vcs_lazy.read()
+
+
+@pytest.mark.parametrize(
+    "storage_cls,storage_mod",
+    [(GSStorage, gs_storage_mod), (AzureStorage, azure_storage_mod)],
+)
+def test_save_bytes_closes_lazy_open_before_staging(
+    monkeypatch, tmp_path, storage_cls, storage_mod
+):
+    monkeypatch.setattr(conda_environment_module, "ARTIFACT_LOCALROOT", str(tmp_path))
+    monkeypatch.setattr(storage_mod, "ARTIFACT_LOCALROOT", str(tmp_path))
+    instances = _record_spooled_tempfiles(monkeypatch)
+
+    payload = b"x" * (1024 * 1024 + 1024)
+    lazy = LazyOpen(None, "rb", url="https://example.com/big.conda")
+    lazy.requests = _FakeRequests(_FakeResponse([payload]))
+
+    spool_closed_before_stage = []
+    real_open = builtins.open
+
+    def tracking_open(file, mode="r", *args, **kwargs):
+        if mode == "wb" and str(file).startswith(str(tmp_path)):
+            spool_closed_before_stage.append(lazy._file.closed)
+        return real_open(file, mode, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", tracking_open)
+
+    class _DummyExecutor:
+        def submit(self, fn, *args, **kwargs):
+            fut = Future()
+            fut.set_result(None)
+            return fut
+
+    class _DummyRootClient:
+        save_bytes_single = staticmethod(lambda *a, **kw: None)
+
+    storage = object.__new__(storage_cls)
+    storage._executor = _DummyExecutor()
+    storage._root_client = _DummyRootClient()
+
+    storage.save_bytes([("pkg/big.conda", lazy)], overwrite=True, len_hint=1)
+
+    assert len(instances) == 1
+    assert instances[0].init_kwargs.get("dir") == str(tmp_path)
+    assert instances[0].closed is True
+    assert spool_closed_before_stage == [True]

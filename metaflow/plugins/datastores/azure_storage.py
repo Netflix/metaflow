@@ -352,10 +352,12 @@ class AzureStorage(DataStoreStorage):
                 if isinstance(byte_stream, tuple):
                     byte_stream, metadata = byte_stream
                 tmp_filename = os.path.join(tmpdir, str(uuid.uuid4()))
+                # Close byte_stream (e.g. a SpooledTemporaryFile in ARTIFACT_LOCALROOT)
+                # before writing the staged copy so both files do not share the volume.
+                with byte_stream as bytes:
+                    data = bytes.read()
                 with open(tmp_filename, "wb") as f:
-                    # make sure to close the file handle after reading.
-                    with byte_stream as bytes:
-                        f.write(bytes.read())
+                    f.write(data)
                 # Fully finish writing the file, before submitting work. Careful with indentation.
 
                 futures.append(
