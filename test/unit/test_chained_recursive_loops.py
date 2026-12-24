@@ -70,3 +70,22 @@ def test_queue_task_switch_chained_recursive_loops_index():
     # Re-queuing the cloned loop_b[][0] index is deduplicated on resume.
     runtime._queue_task_switch(_make_task("loop_a", "loop_a[][2]"), ["loop_b"], True)
     assert len(runtime._run_queue) == 3
+
+
+def test_resume_pre_fix_chained_loop_skips_completed_legacy_index():
+    runtime = _make_runtime()
+    # Pre-fix run cloned loop_b starting at loop_a's final counter + 1 (3).
+    runtime._ran_or_scheduled_task_index.update({"loop_b[][3]", "loop_b[][4]"})
+
+    runtime._queue_task_switch(_make_task("loop_a", "loop_a[][2]"), ["loop_b"], True)
+    assert runtime._run_queue == []
+
+    # Same legacy match inside a foreach.
+    runtime._ran_or_scheduled_task_index.add("loop_b[1][3]")
+    runtime._queue_task_switch(_make_task("loop_a", "loop_a[1][2]"), ["loop_b"], True)
+    assert runtime._run_queue == []
+
+    # Next uncompleted iteration in the pre-fix run still schedules normally.
+    runtime._queue_task_switch(_make_task("loop_b", "loop_b[][4]"), ["loop_b"], True)
+    assert runtime._run_queue == [("loop_b", {"input_paths": ["run/loop_b/1"]})]
+    assert "loop_b[][5]" in runtime._ran_or_scheduled_task_index

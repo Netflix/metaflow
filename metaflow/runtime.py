@@ -1103,6 +1103,9 @@ class NativeRuntime(object):
             raise ValueError(
                 "Index not in the format of {run_id}/{step_name}[{foreach_index}][{iteration_index}]"
             )
+        orig_loop_mode = loop_mode
+        prev_iteration_index = list(iteration_index)
+
         # Update iteration_index
         if loop_mode == LoopBehavior.EXITING:
             iteration_index = iteration_index[:-1]
@@ -1129,7 +1132,30 @@ class NativeRuntime(object):
         iteration_index = ",".join(iteration_index)
 
         if type == "linear":
-            return "%s[%s][%s]" % (next_step, ",".join(foreach_index), iteration_index)
+            new_index = "%s[%s][%s]" % (
+                next_step,
+                ",".join(foreach_index),
+                iteration_index,
+            )
+            # When resuming a run created before chained recursive loops reset
+            # _iteration_stack, completed loop_b tasks were indexed by continuing
+            # loop_a's counter (prev + 1) instead of starting at 0.
+            if (
+                orig_loop_mode == LoopBehavior.EXITING
+                and loop_mode == LoopBehavior.ENTERING
+                and prev_iteration_index
+                and new_index not in self._ran_or_scheduled_task_index
+            ):
+                legacy_iter = list(prev_iteration_index)
+                legacy_iter[-1] = str(int(legacy_iter[-1]) + 1)
+                legacy_index = "%s[%s][%s]" % (
+                    next_step,
+                    ",".join(foreach_index),
+                    ",".join(legacy_iter),
+                )
+                if legacy_index in self._ran_or_scheduled_task_index:
+                    return legacy_index
+            return new_index
         elif type == "join":
             indices = []
             if len(foreach_index) > 0:
