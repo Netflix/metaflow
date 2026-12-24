@@ -76,3 +76,98 @@ def test_packages_and_libraries_merge_with_packages_precedence(
     deco.init()
     assert deco.attributes["packages"] == expected_packages
     assert deco.attributes["libraries"] == {}
+
+
+def test_micromamba_call_without_solver_problems_falls_back_to_stderr(monkeypatch):
+    import subprocess
+    import pytest
+    from metaflow.plugins.pypi.micromamba import Micromamba, MicromambaException
+
+    def fake_check_output(*args, **kwargs):
+        raise subprocess.CalledProcessError(
+            returncode=1,
+            cmd=["micromamba", "create", "--json"],
+            output=b'{"success": false}',
+            stderr=b"critical libmamba Could not fetch channel",
+        )
+
+    monkeypatch.setattr(subprocess, "check_output", fake_check_output)
+    monkeypatch.setattr(Micromamba, "bin", property(lambda self: "micromamba"))
+    mm = object.__new__(Micromamba)
+
+    with pytest.raises(MicromambaException) as exc_info:
+        mm._call(["create"])
+
+    assert "critical libmamba Could not fetch channel" in str(exc_info.value)
+
+
+def test_micromamba_call_empty_json_and_empty_stderr_falls_back_to_exit_code(
+    monkeypatch,
+):
+    import subprocess
+    import pytest
+    from metaflow.plugins.pypi.micromamba import Micromamba, MicromambaException
+
+    def fake_check_output(*args, **kwargs):
+        raise subprocess.CalledProcessError(
+            returncode=2,
+            cmd=["micromamba", "create", "--json"],
+            output=b"{}",
+            stderr=b"",
+        )
+
+    monkeypatch.setattr(subprocess, "check_output", fake_check_output)
+    monkeypatch.setattr(Micromamba, "bin", property(lambda self: "micromamba"))
+    mm = object.__new__(Micromamba)
+
+    with pytest.raises(MicromambaException) as exc_info:
+        mm._call(["create"])
+
+    assert "exit code 2" in str(exc_info.value)
+
+
+def test_micromamba_call_with_solver_problems_preserves_formatting(monkeypatch):
+    import subprocess
+    import pytest
+    from metaflow.plugins.pypi.micromamba import Micromamba, MicromambaException
+
+    def fake_check_output(*args, **kwargs):
+        raise subprocess.CalledProcessError(
+            returncode=1,
+            cmd=["micromamba", "create", "--json"],
+            output=b'{"solver_problems": ["nothing provides foo"]}',
+            stderr=b"ignored stderr",
+        )
+
+    monkeypatch.setattr(subprocess, "check_output", fake_check_output)
+    monkeypatch.setattr(Micromamba, "bin", property(lambda self: "micromamba"))
+    mm = object.__new__(Micromamba)
+
+    with pytest.raises(MicromambaException) as exc_info:
+        mm._call(["create"])
+
+    assert "nothing provides foo" in str(exc_info.value)
+    assert "ignored stderr" not in str(exc_info.value)
+
+
+def test_micromamba_call_malformed_json_falls_back_to_stderr(monkeypatch):
+    import subprocess
+    import pytest
+    from metaflow.plugins.pypi.micromamba import Micromamba, MicromambaException
+
+    def fake_check_output(*args, **kwargs):
+        raise subprocess.CalledProcessError(
+            returncode=1,
+            cmd=["micromamba", "create", "--json"],
+            output=b"not valid json",
+            stderr=b"unexpected output format",
+        )
+
+    monkeypatch.setattr(subprocess, "check_output", fake_check_output)
+    monkeypatch.setattr(Micromamba, "bin", property(lambda self: "micromamba"))
+    mm = object.__new__(Micromamba)
+
+    with pytest.raises(MicromambaException) as exc_info:
+        mm._call(["create"])
+
+    assert "unexpected output format" in str(exc_info.value)
