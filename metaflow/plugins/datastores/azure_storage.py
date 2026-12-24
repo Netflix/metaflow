@@ -358,6 +358,7 @@ class AzureStorage(DataStoreStorage):
                     data = bytes.read()
                 with open(tmp_filename, "wb") as f:
                     f.write(data)
+                del data
                 # Fully finish writing the file, before submitting work. Careful with indentation.
 
                 futures.append(
