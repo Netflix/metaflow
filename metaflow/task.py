@@ -455,7 +455,11 @@ class MetaflowTask(object):
                     "Step *%s* is a recursive step but got multiple inputs." % step_name
                 )
             inp = inputs[0]
-            if "_iteration_stack" not in inp or not inp["_iteration_stack"]:
+            if (
+                inp.step_name != step_name
+                or "_iteration_stack" not in inp
+                or not inp["_iteration_stack"]
+            ):
                 # Case 1b)
                 self.flow._iteration_stack = [0]
             else:
