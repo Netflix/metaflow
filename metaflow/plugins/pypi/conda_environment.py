@@ -16,7 +16,7 @@ from urllib.parse import unquote, urlparse
 
 from metaflow.debug import debug
 from metaflow.exception import MetaflowException
-from metaflow.metaflow_config import ARTIFACT_LOCALROOT, get_pinned_conda_libs
+from metaflow.metaflow_config import get_pinned_conda_libs
 from metaflow.metaflow_environment import MetaflowEnvironment
 from metaflow.packaging_sys import ContentType
 
@@ -603,7 +603,6 @@ class LazyOpen(BufferedIOBase):
             response.raise_for_status()
             tmp = tempfile.SpooledTemporaryFile(
                 max_size=_SPOOL_MAX_SIZE,
-                dir=ARTIFACT_LOCALROOT,
                 prefix="metaflow.conda.download.",
             )
             try:
