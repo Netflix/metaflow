@@ -319,9 +319,9 @@ class Micromamba(object):
             return {}
         except subprocess.CalledProcessError as e:
             msg = "command '{cmd}' returned error ({code})\n{stderr}"
+            err = []
             try:
                 output = json.loads(e.output)
-                err = []
                 v_pkgs = ["__cuda", "__glibc"]
                 for error in output.get("solver_problems", []):
                     # raise a specific error message for virtual package related errors
@@ -357,22 +357,20 @@ class Micromamba(object):
                             )
                         )
                     err.append(error)
-                raise MicromambaException(
-                    msg.format(
-                        cmd=" ".join(e.cmd),
-                        code=e.returncode,
-                        output=e.output.decode(),
-                        stderr="\n".join(err),
-                    )
-                )
             except (TypeError, ValueError):
                 pass
+            stderr = (
+                "\n".join(err)
+                if err
+                else (e.stderr.decode() if e.stderr else "")
+                or "exit code %s" % e.returncode
+            )
             raise MicromambaException(
                 msg.format(
                     cmd=" ".join(e.cmd),
                     code=e.returncode,
                     output=e.output.decode(),
-                    stderr=e.stderr.decode(),
+                    stderr=stderr,
                 )
             )
 
