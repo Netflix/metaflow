@@ -1103,21 +1103,8 @@ class NativeRuntime(object):
             raise ValueError(
                 "Index not in the format of {run_id}/{step_name}[{foreach_index}][{iteration_index}]"
             )
-        if loop_mode == LoopBehavior.NONE:
-            # Check if we are entering a looping construct. Right now, only recursive
-            # steps are looping constructs
-            next_step_node = self._graph[next_step]
-            if (
-                next_step_node.type == "split-switch"
-                and next_step in next_step_node.out_funcs
-            ):
-                loop_mode = LoopBehavior.ENTERING
-
         # Update iteration_index
-        if loop_mode == LoopBehavior.ENTERING:
-            # We are entering a loop, so we add a new iteration level
-            iteration_index.append("0")
-        elif loop_mode == LoopBehavior.EXITING:
+        if loop_mode == LoopBehavior.EXITING:
             iteration_index = iteration_index[:-1]
         elif loop_mode == LoopBehavior.LOOPING:
             if len(iteration_index) == 0:
@@ -1125,6 +1112,20 @@ class NativeRuntime(object):
                     "In looping mode but there is no iteration index"
                 )
             iteration_index[-1] = str(int(iteration_index[-1]) + 1)
+
+        if loop_mode in (LoopBehavior.NONE, LoopBehavior.EXITING):
+            # Check if we are entering a looping construct (including immediately
+            # after exiting a previous recursive step).
+            next_step_node = self._graph[next_step]
+            if (
+                next_step_node.type == "split-switch"
+                and next_step in next_step_node.out_funcs
+            ):
+                loop_mode = LoopBehavior.ENTERING
+
+        if loop_mode == LoopBehavior.ENTERING:
+            # We are entering a loop, so we add a new iteration level
+            iteration_index.append("0")
         iteration_index = ",".join(iteration_index)
 
         if type == "linear":
