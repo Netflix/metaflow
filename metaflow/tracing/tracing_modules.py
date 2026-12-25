@@ -52,6 +52,13 @@ def init_tracing():
         pass
 
 
+def _flush_tracer_provider():
+    try:
+        tracer_provider.force_flush()
+    except Exception as e:  # pylint: disable=broad-except
+        print("TracerProvider failed to flush traces", e, file=sys.stderr)
+
+
 @contextlib.contextmanager
 def post_fork():
     global tracer_provider
@@ -59,9 +66,13 @@ def post_fork():
     tracer_provider = None
     init_tracing()
 
+    if tracer_provider is None:
+        yield
+        return
+
     token = context.attach(extract(os.environ))
     try:
-        tracer = trace_api.get_tracer_provider().get_tracer(__name__)
+        tracer = tracer_provider.get_tracer(__name__)
         with tracer.start_as_current_span(
             "fork", kind=trace_api.SpanKind.SERVER
         ) as span:
@@ -70,6 +81,7 @@ def post_fork():
             yield
     finally:
         context.detach(token)
+        _flush_tracer_provider()
 
 
 def cli(name: str):
@@ -84,7 +96,7 @@ def cli(name: str):
 
             token = context.attach(extract(os.environ))
             try:
-                tracer = trace_api.get_tracer_provider().get_tracer(__name__)
+                tracer = tracer_provider.get_tracer(__name__)
                 with tracer.start_as_current_span(
                     name, kind=trace_api.SpanKind.SERVER
                 ) as span:
@@ -93,10 +105,7 @@ def cli(name: str):
                     return func(*args, **kwargs)
             finally:
                 context.detach(token)
-                try:
-                    tracer_provider.force_flush()
-                except Exception as e:  # pylint: disable=broad-except
-                    print("TracerProvider failed to flush traces", e, file=sys.stderr)
+                _flush_tracer_provider()
 
         return wrapper_func
 
@@ -110,7 +119,10 @@ def inject_tracing_vars(env_dict: Dict[str, str]) -> Dict[str, str]:
 
 def get_trace_id() -> str:
     try:
-        return format_trace_id(trace_api.get_current_span().get_span_context().trace_id)
+        span_context = trace_api.get_current_span().get_span_context()
+        if not getattr(span_context, "is_valid", True) or not span_context.trace_id:
+            return ""
+        return format_trace_id(span_context.trace_id)
     except Exception:
         return ""
 
@@ -120,7 +132,7 @@ def traced(name: str, attrs: Optional[Dict] = None):
     if tracer_provider is None:
         yield
         return
-    tracer = trace_api.get_tracer_provider().get_tracer(__name__)
+    tracer = tracer_provider.get_tracer(__name__)
     with tracer.start_as_current_span(name) as span:
         if attrs:
             for k, v in attrs.items():
@@ -134,7 +146,7 @@ def tracing(func):
         if tracer_provider is None:
             return func(*args, **kwargs)
 
-        tracer = trace_api.get_tracer_provider().get_tracer(func.__module__)
+        tracer = tracer_provider.get_tracer(func.__module__)
         with tracer.start_as_current_span(func.__name__):
             return func(*args, **kwargs)
 
