@@ -739,7 +739,7 @@ class Kubernetes(object):
         self._output_final_logs = False
 
         def _has_updates():
-            if self._job.is_running:
+            if not self._job.is_done:
                 return True
             # Make sure to output final tail for a job that has finished.
             if not self._output_final_logs:
@@ -766,14 +766,8 @@ class Kubernetes(object):
         # TODO : For hard crashes, we can fetch logs from the pod.
         if self._job.has_failed:
             exit_code, reason = self._job.reason
-            msg = next(
-                msg
-                for msg in [
-                    reason,
-                    "Task crashed",
-                ]
-                if msg is not None
-            )
+            # reason can be an empty string, e.g. for a pod killed while pending
+            msg = reason or "Task crashed"
             if exit_code:
                 if int(exit_code) == 139:
                     raise KubernetesException("Task failed with a segmentation fault.")
