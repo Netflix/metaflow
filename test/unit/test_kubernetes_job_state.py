@@ -1,7 +1,8 @@
+import sys
+from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
 import pytest
-from kubernetes import client
 
 from metaflow.plugins.kubernetes.kubernetes_job import RunningJob, k8s_retry
 
@@ -40,14 +41,22 @@ def test_running_container_is_running():
 
 
 @pytest.mark.parametrize("status", [429, 500, 502, 503, 504])
-def test_transient_errors_are_retried(status):
+def test_transient_errors_are_retried(status, monkeypatch):
+    # Stand-in for the kubernetes package, which unit test jobs do not install
+    class ApiException(Exception):
+        def __init__(self, status):
+            self.status = status
+
+    fake = ModuleType("kubernetes")
+    fake.client = SimpleNamespace(rest=SimpleNamespace(ApiException=ApiException))
+    monkeypatch.setitem(sys.modules, "kubernetes", fake)
     calls = []
 
     @k8s_retry()
     def flaky():
         calls.append(1)
         if len(calls) == 1:
-            raise client.rest.ApiException(status=status)
+            raise ApiException(status)
         return "ok"
 
     with patch("time.sleep"):
