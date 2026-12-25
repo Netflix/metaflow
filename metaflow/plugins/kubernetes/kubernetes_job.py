@@ -44,7 +44,8 @@ def k8s_retry(deadline_seconds=60, max_backoff=32):
                     result = function(*args, **kwargs)
                     return result
                 except client.rest.ApiException as e:
-                    if e.status == 500:
+                    # Rate limiting and transient server-side errors
+                    if e.status in (429, 500, 502, 503, 504):
                         current_t = time.time()
                         backoff_delay = min(
                             math.pow(2, retry_number) + random.random(), max_backoff
@@ -645,13 +646,12 @@ class RunningJob(object):
     @property
     def has_failed(self):
         # Detect failure in the container, pod, or Job status. A parallelism
-        # value of zero means this job was intentionally terminated.
-        if self._job["spec"].get("parallelism") == 0:
-            return False
+        # value of zero means the job was killed, which also counts as failure.
         retval = self.is_done and (
             bool(self._job["status"].get("failed"))
             or (self._pod or {}).get("status", {}).get("phase") == "Failed"
             or self._has_any_container_failed()
+            or self._job["spec"]["parallelism"] == 0
         )
         return retval
 
@@ -728,7 +728,11 @@ class RunningJob(object):
         if self.is_done:
             return False
 
-        return not self._are_pod_containers_done
+        statuses = self._pod.get("status", {}).get("container_statuses") or []
+        return any(
+            (status.get("state") or {}).get("running") is not None
+            for status in statuses
+        )
 
     @property
     def is_waiting(self):

@@ -66,24 +66,9 @@ def test_reason_reports_failing_container_not_first():
 
 
 def test_has_failed_when_parallelism_zero():
-    rj = make_job([RUNNING], phase="Running")
+    # Killed before the pod came up: no patching, so is_done is exercised too
+    rj = make_job([], phase="Pending")
+    rj._pod = {}
     rj._job["spec"] = {"parallelism": 0}
-    with patch.object(RunningJob, "is_done", True):
-        assert rj.has_failed is False
-
-
-@pytest.mark.parametrize(
-    "container_statuses,phase,job_failed",
-    [
-        ([terminated(137, "OOMKilled")], "Failed", None),
-        ([terminated(137, "OOMKilled")], "Running", 1),
-        ([terminated(137, "OOMKilled")], "Failed", 1),
-    ],
-)
-def test_parallelism_zero_takes_precedence_over_failure_status(
-    container_statuses, phase, job_failed
-):
-    rj = make_job(container_statuses, phase=phase, job_failed=job_failed)
-    rj._job["spec"] = {"parallelism": 0}
-    with patch.object(RunningJob, "is_done", True):
-        assert rj.has_failed is False
+    assert rj.is_done is True
+    assert rj.has_failed is True
