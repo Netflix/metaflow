@@ -35,10 +35,10 @@ def _create_otel_exporter():
         "timeout": 1,
     }
 
+    headers = dict(SERVICE_HEADERS) if SERVICE_HEADERS else {}
     if SERVICE_AUTH_KEY:
-        config["headers"] = {"x-api-key": SERVICE_AUTH_KEY}
-    elif SERVICE_HEADERS:
-        config["headers"] = SERVICE_HEADERS
+        headers["x-api-key"] = SERVICE_AUTH_KEY
+    config["headers"] = headers
 
     return OTLPSpanExporter(**config)
 
