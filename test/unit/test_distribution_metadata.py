@@ -52,8 +52,9 @@ def built_distributions(tmp_path_factory):
     project_root.mkdir()
     _copy_distribution_sources(project_root)
 
-    output_dir = build_root / "dist"
-    output_dir.mkdir()
+    output_dirs = {name: build_root / name for name in EXPECTED_PYTHON}
+    for output_dir in output_dirs.values():
+        output_dir.mkdir()
     generate_stubs = subprocess.run(
         [
             sys.executable,
@@ -70,14 +71,20 @@ def built_distributions(tmp_path_factory):
         text=True,
     )
     assert generate_stubs.returncode == 0, generate_stubs.stdout + generate_stubs.stderr
-    _build_distribution(project_root, output_dir)
-    _build_distribution(project_root / "stubs", output_dir)
+    _build_distribution(project_root, output_dirs["metaflow"])
+    _build_distribution(project_root / "stubs", output_dirs["metaflow-stubs"])
 
     artifacts = {}
     for name in EXPECTED_PYTHON:
+        output_dir = output_dirs[name]
         normalized_name = name.replace("-", "_")
         wheels = list(output_dir.glob("%s-*.whl" % normalized_name))
-        sdists = list(output_dir.glob("%s-*.tar.gz" % normalized_name))
+        sdists = list(
+            {
+                *output_dir.glob("%s-*.tar.gz" % normalized_name),
+                *output_dir.glob("%s-*.tar.gz" % name),
+            }
+        )
         assert len(wheels) == 1, "Expected one %s wheel, found %s" % (name, wheels)
         assert len(sdists) == 1, "Expected one %s sdist, found %s" % (name, sdists)
         wheel = wheels[0]
