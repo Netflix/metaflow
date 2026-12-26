@@ -7,3 +7,5 @@ pytest-mock
 pytest-rerunfailures
 pytest-timeout
 pytest-xdist
+wheel<0.43; python_version < "3.8"
+wheel; python_version >= "3.8"
