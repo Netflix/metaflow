@@ -90,6 +90,18 @@ class StepFunctions(object):
         self._cron = self._cron()
         self._state_machine_arn = None
 
+    @staticmethod
+    def _distributed_map_result_writer(output_path):
+        if not output_path:
+            raise StepFunctionsException(
+                "METAFLOW_SFN_S3_DISTRIBUTED_MAP_OUTPUT_PATH (or "
+                "METAFLOW_DATASTORE_SYSROOT_S3) must be set when using "
+                "--use-distributed-map."
+            )
+        if output_path.startswith("s3://"):
+            output_path = output_path[len("s3://") :]
+        return tuple((output_path.split("/", 1) + [""])[:2])
+
     def to_json(self):
         return self._workflow.to_json(pretty=True)
 
@@ -429,16 +441,9 @@ class StepFunctions(object):
                     # do...
                     .result_writer(
                         *(
-                            (
-                                (
-                                    SFN_S3_DISTRIBUTED_MAP_OUTPUT_PATH[len("s3://") :]
-                                    if SFN_S3_DISTRIBUTED_MAP_OUTPUT_PATH.startswith(
-                                        "s3://"
-                                    )
-                                    else SFN_S3_DISTRIBUTED_MAP_OUTPUT_PATH
-                                ).split("/", 1)
-                                + [""]
-                            )[:2]
+                            self._distributed_map_result_writer(
+                                SFN_S3_DISTRIBUTED_MAP_OUTPUT_PATH
+                            )
                             if self.use_distributed_map
                             else (None, None)
                         )
