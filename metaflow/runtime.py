@@ -665,7 +665,7 @@ class NativeRuntime(object):
         if not self._clone_failures:
             return
         step_name, task_id, error = self._clone_failures[0]
-        raise RuntimeError(
+        message = (
             "Cloning %d task(s) from %s failed, so the resumed run is incomplete. "
             "First failure: %s/%s: %s"
             % (
@@ -676,6 +676,15 @@ class NativeRuntime(object):
                 error,
             )
         )
+        # Tell the followers before raising: they wait for _resume_done, which is
+        # only written on success, and would otherwise poll for ever.
+        params_task = getattr(self, "_params_task", None)
+        if params_task is not None:
+            try:
+                params_task.mark_resume_failed(message)
+            except Exception:
+                pass
+        raise RuntimeError(message)
 
     def clone_original_run(self, generate_task_obj=False, verbose=True):
         self._logger(
@@ -1824,6 +1833,13 @@ class Task(object):
                         if self._resume_done:
                             break
 
+                        if ds.has_metadata("_resume_failed", add_attempt=False):
+                            raise RuntimeError(
+                                "The resume leader failed while cloning %s/%s, so "
+                                "this task cannot continue. See the leader's log."
+                                % (self.run_id, self.step)
+                            )
+
                         self.log(
                             "Waiting for resume leader to complete. Sleeping for %ds..."
                             % RESUME_POLL_SECONDS,
@@ -1948,6 +1964,18 @@ class Task(object):
         # this done file, but the risk should be minimal.
         self._ds._dangerous_save_metadata_post_done(
             {"_resume_done": True}, add_attempt=False
+        )
+
+    def mark_resume_failed(self, error):
+        assert (
+            self.step == "_parameters"
+        ), "Only _parameters step can mark a resume as failed."
+        assert self.is_resume_leader(), "Only the resume leader can mark it."
+
+        # The leader is about to raise, so write the marker first: followers poll
+        # for _resume_done and would wait for ever otherwise.
+        self._ds._dangerous_save_metadata_post_done(
+            {"_resume_failed": str(error)}, add_attempt=False
         )
 
     def _get_task_id(self, task_id):

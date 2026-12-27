@@ -56,3 +56,33 @@ def test_raise_on_clone_failures_names_the_first_failure():
 
 def test_raise_on_clone_failures_is_quiet_when_every_task_cloned():
     assert _runtime()._raise_on_clone_failures() is None
+
+
+def test_raise_on_clone_failures_marks_the_resume_failed_for_followers():
+    # Followers poll for _resume_done, which is only written on success, so the
+    # leader must leave a failure marker before it raises.
+    rt = _runtime()
+    marked = []
+    rt._params_task = SimpleNamespace(mark_resume_failed=marked.append)
+    rt._clone_failures.append(("train", "task-1", IOError("datastore unavailable")))
+
+    with pytest.raises(RuntimeError):
+        rt._raise_on_clone_failures()
+
+    assert len(marked) == 1
+    assert "train/task-1" in marked[0]
+
+
+def test_raise_on_clone_failures_still_raises_if_marking_fails():
+    rt = _runtime()
+
+    def boom(_):
+        raise RuntimeError("cannot write metadata")
+
+    rt._params_task = SimpleNamespace(mark_resume_failed=boom)
+    rt._clone_failures.append(("train", "task-1", IOError("datastore unavailable")))
+
+    with pytest.raises(RuntimeError) as exc:
+        rt._raise_on_clone_failures()
+
+    assert "train/task-1" in str(exc.value)
