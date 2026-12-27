@@ -31,7 +31,23 @@ def test_task_ds_id_distinguishes_roots_that_differ_by_a_separator():
 def test_ds_ids_are_stable_for_the_same_root():
     args = ("s3", "s3://bkt/root", "Flow")
     assert FileCache.flow_ds_id(*args) == FileCache.flow_ds_id(*args)
-    assert FileCache.flow_ds_id(*args) == "s3.bkt_root.Flow"
+    assert FileCache.flow_ds_id(*args).startswith("s3.bkt_root_")
+    assert FileCache.flow_ds_id(*args).endswith(".Flow")
+
+
+def test_roots_whose_readable_parts_are_ambiguous_still_differ():
+    # a_/b and a/_b both read as a__b once separators are replaced.
+    assert FileCache.flow_ds_id("s3", "s3://bkt/a_/b", "Flow") != FileCache.flow_ds_id(
+        "s3", "s3://bkt/a/_b", "Flow"
+    )
+
+
+def test_long_roots_keep_the_id_short():
+    root = "s3://bkt/" + "_".join("segment%03d" % i for i in range(40))
+    flow_id = FileCache.flow_ds_id("s3", root, "Flow")
+    task_id = FileCache.task_ds_id("s3", root, "Flow", "1", "step", "task", 0)
+    assert len(flow_id) < 80
+    assert len(task_id) < 120
 
 
 def test_ds_ids_still_separate_flows_and_types():

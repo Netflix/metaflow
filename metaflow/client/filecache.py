@@ -314,11 +314,15 @@ class FileCache(object):
 
     @staticmethod
     def _sanitize_root(ds_root):
-        # Escape the separator before replacing path separators with it, so that
-        # distinct roots cannot collapse to the same id: s3://bkt/ml_dev/x and
-        # s3://bkt/ml/dev/x both used to become bkt_ml_dev_x.
+        # The readable part alone is ambiguous: replacing "/" with "_" makes
+        # s3://bkt/a_/b and s3://bkt/a/_b identical. Append a digest of the exact
+        # root so distinct roots always get distinct ids, keep the readable part
+        # short enough for a filename, and change the shape of the id so entries
+        # written by the old encoding are never read back as if they were new.
         p = urlparse(ds_root)
-        return (p.netloc + p.path).replace("_", "__").replace("/", "_")
+        root = p.netloc + p.path
+        readable = root.replace("/", "_")[:48]
+        return "%s_%s" % (readable, sha1(root.encode("utf-8")).hexdigest()[:10])
 
     @staticmethod
     def flow_ds_id(ds_type, ds_root, flow_name):
