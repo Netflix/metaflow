@@ -94,9 +94,14 @@ class SaveLogsPeriodicallySidecar(object):
         FILES = [os.environ["MFLOG_STDOUT"], os.environ["MFLOG_STDERR"]]
         start_time = time.time()
         sizes = [0 for _ in FILES]
+        # A failure keeps the bytes for the next tick, so back off between
+        # attempts: the tick interval is small early in a run, and a datastore
+        # that stays down would otherwise be retried many times a second.
+        failures = 0
+        retry_at = 0.0
         while self.is_alive:
             new_sizes = list(map(_file_size, FILES))
-            if new_sizes != sizes:
+            if new_sizes != sizes and time.time() >= retry_at:
                 previous_sizes = sizes
                 sizes = new_sizes
                 if self._enable_debug_logs:
@@ -118,4 +123,9 @@ class SaveLogsPeriodicallySidecar(object):
                     # tick: the next one retries these bytes instead of
                     # skipping them until the logs change again.
                     sizes = previous_sizes
+                    failures += 1
+                    retry_at = time.time() + min(2 ** failures, 60)
+                else:
+                    failures = 0
+                    retry_at = 0.0
             time.sleep(update_delay(time.time() - start_time))

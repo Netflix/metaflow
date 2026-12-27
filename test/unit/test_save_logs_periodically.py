@@ -292,18 +292,63 @@ def test_update_loop_retries_after_a_failed_save_logs(monkeypatch, mocker, tmp_p
     sidecar._call_save_logs = fake_save_logs
     ticks = []
 
-    def fake_sleep(_):
+    clock = {"now": 100.0}
+
+    def fake_sleep(seconds):
         ticks.append(1)
+        clock["now"] += seconds + 5
         if len(ticks) >= 2:
             sidecar.is_alive = False
 
     mocker.patch(
         "metaflow.mflog.save_logs_periodically.time.sleep", side_effect=fake_sleep
     )
-    mocker.patch("metaflow.mflog.save_logs_periodically.time.time", return_value=100)
+    mocker.patch(
+        "metaflow.mflog.save_logs_periodically.time.time",
+        side_effect=lambda: clock["now"],
+    )
 
     sidecar._update_loop()
 
     # The log files never grow, so a second call can only come from the failed
     # upload being retried instead of its bytes being skipped.
     assert len(calls) == 2
+
+
+def test_update_loop_backs_off_between_failed_attempts(monkeypatch, mocker, tmp_path):
+    stdout = tmp_path / "stdout"
+    stderr = tmp_path / "stderr"
+    stdout.write_bytes(b"out\n")
+    stderr.write_bytes(b"err\n")
+    monkeypatch.setenv("MFLOG_STDOUT", str(stdout))
+    monkeypatch.setenv("MFLOG_STDERR", str(stderr))
+    monkeypatch.delenv("PERIODICAL_UPLOADER_LOG_PATH", raising=False)
+    sidecar = _new_sidecar(False)
+    sidecar.is_alive = True
+    calls = []
+
+    def always_fail():
+        calls.append(1)
+        return 1
+
+    sidecar._call_save_logs = always_fail
+    ticks = []
+
+    def fake_sleep(_):
+        ticks.append(1)
+        if len(ticks) >= 5:
+            sidecar.is_alive = False
+
+    # The clock only moves when the loop sleeps, so the backoff window stays open
+    # for the next ticks: five ticks, but only one upload attempt.
+    clock = {"now": 1000.0}
+    mocker.patch("metaflow.mflog.save_logs_periodically.time.sleep", side_effect=fake_sleep)
+    mocker.patch(
+        "metaflow.mflog.save_logs_periodically.time.time",
+        side_effect=lambda: clock["now"],
+    )
+
+    sidecar._update_loop()
+
+    assert len(ticks) == 5
+    assert len(calls) == 1
