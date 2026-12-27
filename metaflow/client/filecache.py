@@ -313,15 +313,21 @@ class FileCache(object):
         self._objects = sorted(objects, reverse=False)
 
     @staticmethod
-    def flow_ds_id(ds_type, ds_root, flow_name):
+    def _sanitize_root(ds_root):
+        # Escape the separator before replacing path separators with it, so that
+        # distinct roots cannot collapse to the same id: s3://bkt/ml_dev/x and
+        # s3://bkt/ml/dev/x both used to become bkt_ml_dev_x.
         p = urlparse(ds_root)
-        sanitized_root = (p.netloc + p.path).replace("/", "_")
+        return (p.netloc + p.path).replace("_", "__").replace("/", "_")
+
+    @staticmethod
+    def flow_ds_id(ds_type, ds_root, flow_name):
+        sanitized_root = FileCache._sanitize_root(ds_root)
         return ".".join([ds_type, sanitized_root, flow_name])
 
     @staticmethod
     def task_ds_id(ds_type, ds_root, flow_name, run_id, step_name, task_id, attempt):
-        p = urlparse(ds_root)
-        sanitized_root = (p.netloc + p.path).replace("/", "_")
+        sanitized_root = FileCache._sanitize_root(ds_root)
         return ".".join(
             [
                 ds_type,
