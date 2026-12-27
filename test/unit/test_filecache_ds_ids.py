@@ -57,3 +57,13 @@ def test_ds_ids_still_separate_flows_and_types():
     assert FileCache.flow_ds_id("s3", "s3://bkt/root", "A") != FileCache.flow_ds_id(
         "azure", "s3://bkt/root", "A"
     )
+
+
+def test_ids_handle_a_local_path_that_is_not_valid_utf8():
+    import os
+
+    root = os.fsdecode(b"/tmp/\xff/.metaflow")
+    flow_id = FileCache.flow_ds_id("local", root, "Flow")
+    task_id = FileCache.task_ds_id("local", root, "Flow", "1", "step", "task", 0)
+    assert flow_id.startswith("local.")
+    assert task_id.startswith("local.")

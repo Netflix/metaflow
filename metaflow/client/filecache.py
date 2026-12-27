@@ -322,7 +322,10 @@ class FileCache(object):
         p = urlparse(ds_root)
         root = p.netloc + p.path
         readable = root.replace("/", "_")[:48]
-        return "%s_%s" % (readable, sha1(root.encode("utf-8")).hexdigest()[:10])
+        # surrogateescape keeps a local path that is not valid UTF-8 (os.fsdecode
+        # of arbitrary bytes) encodable instead of raising.
+        digest = sha1(root.encode("utf-8", "surrogateescape")).hexdigest()[:10]
+        return "%s_%s" % (readable, digest)
 
     @staticmethod
     def flow_ds_id(ds_type, ds_root, flow_name):
