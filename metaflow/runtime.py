@@ -403,6 +403,9 @@ class NativeRuntime(object):
         self._clone_run_id = clone_run_id
         self._clone_only = clone_only
         self._cloned_tasks = []
+        # (step_name, task_id, error) for every task that failed to clone. A
+        # resume that leaves a task behind must fail instead of finishing.
+        self._clone_failures = []
         self._ran_or_scheduled_task_index = set()
         self._reentrant = reentrant
         self._run_url = None
@@ -655,6 +658,24 @@ class NativeRuntime(object):
                     self._flow.name, self._clone_run_id, step_name, task_id, str(e)
                 )
             )
+            self._clone_failures.append((step_name, task_id, e))
+
+    def _raise_on_clone_failures(self):
+        """Fail the resume if any task could not be cloned."""
+        if not self._clone_failures:
+            return
+        step_name, task_id, error = self._clone_failures[0]
+        raise RuntimeError(
+            "Cloning %d task(s) from %s failed, so the resumed run is incomplete. "
+            "First failure: %s/%s: %s"
+            % (
+                len(self._clone_failures),
+                self._clone_run_id,
+                step_name,
+                task_id,
+                error,
+            )
+        )
 
     def clone_original_run(self, generate_task_obj=False, verbose=True):
         self._logger(
@@ -786,6 +807,7 @@ class NativeRuntime(object):
                 ) in inputs
             ]
             _, _ = futures.wait(all_tasks)
+        self._raise_on_clone_failures()
         self._logger(
             "{}/{} cloned!".format(self._flow.name, self._clone_run_id), system_msg=True
         )
