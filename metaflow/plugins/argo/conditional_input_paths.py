@@ -11,7 +11,7 @@ def _step_name_from_path(path):
     return None
 
 
-def generate_input_paths(input_paths, skippable_steps):
+def generate_input_paths(input_paths, skippable_steps, skip_if_seen=None):
     # => run_id/step/:foo,bar
     # input_paths are base64 encoded due to Argo shenanigans
     try:
@@ -32,6 +32,14 @@ def generate_input_paths(input_paths, skippable_steps):
     ]
 
     skippable_steps = [step for step in skippable_steps if step]
+    if skip_if_seen is not None:
+        executed = {_step_name_from_path(p) for p in trimmed}
+        to_drop = {s for s, kids in skip_if_seen.items() if executed & kids}
+        pathspecs_to_use = [
+            p for p in trimmed if _step_name_from_path(p) not in to_drop
+        ]
+        return compress_list(pathspecs_to_use, zlibmin=inf)
+
     skippable_step_set = set(skippable_steps)
     paths_by_step = {}
     for path in trimmed:
@@ -58,5 +66,11 @@ if __name__ == "__main__":
         skippable_steps = sys.argv[2].split(",")
     except IndexError:
         skippable_steps = []
+    skip_if_seen = None
+    if len(sys.argv) > 3 and sys.argv[3]:
+        skip_if_seen = {
+            s: set(filter(None, kids.split("|")))
+            for s, kids in (entry.split(":", 1) for entry in sys.argv[3].split(","))
+        }
 
-    print(generate_input_paths(input_paths, skippable_steps))
+    print(generate_input_paths(input_paths, skippable_steps, skip_if_seen))

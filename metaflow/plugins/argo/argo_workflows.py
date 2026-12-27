@@ -1428,40 +1428,13 @@ class ArgoWorkflows(object):
                         "{{=sprig.int(sprig.sub(sprig.int(inputs.parameters['num-parallel']),1))}}"
                     ),
                 ]
-                # Resolve retry strategy to determine if we should add retry-related parameters.
-                # {{retries}} is only available if retryStrategy is specified in the template.
-                max_user_code_retries = 0
-                max_error_retries = 0
-                for decorator in node.decorators:
-                    user_code_retries, error_retries = decorator.step_task_retry_count()
-                    max_user_code_retries = max(
-                        max_user_code_retries, user_code_retries
+                # Resolve jobset-name. {{retries}} is only in scope on the child Resource
+                # Template (where retryStrategy is attached), so it is appended there.
+                parameters.append(
+                    Parameter("jobset-name").value(
+                        "js-{{inputs.parameters.task-id-entropy}}"
                     )
-                    max_error_retries = max(max_error_retries, error_retries)
-
-                total_retries = max_user_code_retries + max_error_retries
-                if total_retries > 0:
-                    parameters.extend(
-                        [
-                            Parameter("retryCount").value("{{retries}}"),
-                            # The job-setname needs to be unique for each retry
-                            # and we cannot use the `generateName` field in the
-                            # Jobset Manifest since we need to construct the subdomain
-                            # and control pod domain name pre-hand. So we will use
-                            # the retry count to ensure that the jobset name is unique
-                            Parameter("jobset-name").value(
-                                "js-{{inputs.parameters.task-id-entropy}}{{retries}}",
-                            ),
-                        ]
-                    )
-                else:
-                    parameters.extend(
-                        [
-                            Parameter("jobset-name").value(
-                                "js-{{inputs.parameters.task-id-entropy}}",
-                            )
-                        ]
-                    )
+                )
 
                 dag_task = (
                     DAGTask(self._sanitize(node.name))
@@ -2274,15 +2247,7 @@ class ArgoWorkflows(object):
             # {{retries}} is only available if retryStrategy is specified
             # For custom kubernetes manifests, we will pass the retryCount as a parameter
             # and use that in the manifest.
-            retry_count = (
-                (
-                    "{{retries}}"
-                    if not node.parallel_step
-                    else "{{inputs.parameters.retryCount}}"
-                )
-                if total_retries
-                else 0
-            )
+            retry_count = "{{retries}}" if total_retries else 0
 
             minutes_between_retries = int(minutes_between_retries)
 
@@ -2424,12 +2389,20 @@ class ArgoWorkflows(object):
             ):
                 # we need to pass in the set of conditional in_funcs to the pathspec generating script as in the case of split-switch skipping cases,
                 # non-conditional input-paths need to be ignored in favour of conditional ones when they have executed.
-                skippable_input_steps = ",".join(
-                    self._skippable_input_steps_in_dag_order(node)
-                )
+                skippable_steps = self._skippable_input_steps_in_dag_order(node)
+                in_set = set(node.in_funcs)
+                skip_map = []
+                for s in skippable_steps:
+                    seen, stack = set(), list(self.graph[s].out_funcs)
+                    while stack:
+                        cur = stack.pop()
+                        if cur not in (node.name, s) and cur not in seen:
+                            seen.add(cur)
+                            stack.extend(self.graph[cur].out_funcs)
+                    skip_map.append("%s:%s" % (s, "|".join(sorted(seen & in_set))))
                 input_paths = (
-                    "$(python -m metaflow.plugins.argo.conditional_input_paths %s %s)"
-                    % (input_paths, skippable_input_steps)
+                    "$(python -m metaflow.plugins.argo.conditional_input_paths %s %s %s)"
+                    % (input_paths, ",".join(skippable_steps), ",".join(skip_map))
                 )
             elif (
                 node.type == "join"
@@ -2699,10 +2672,6 @@ class ArgoWorkflows(object):
                         Parameter("workerCount"),
                     ]
                 )
-                # {{retries}} is only available if retryStrategy is specified in the template.
-                # Only add retryCount input parameter if total_retries > 0.
-                if total_retries > 0:
-                    inputs.append(Parameter("retryCount"))
 
             if node.is_inside_foreach and self.graph[node.out_funcs[0]].type == "join":
                 if any(
@@ -2816,7 +2785,11 @@ class ArgoWorkflows(object):
             # twice, but due to issues with variable substitution, we will have to
             # live with this routine.
             if node.parallel_step:
-                jobset_name = "{{inputs.parameters.jobset-name}}"
+                jobset_name = (
+                    "{{inputs.parameters.jobset-name}}{{retries}}"
+                    if total_retries > 0
+                    else "{{inputs.parameters.jobset-name}}"
+                )
                 jobset = KubernetesArgoJobSet(
                     kubernetes_sdk=kubernetes_sdk,
                     name=jobset_name,

@@ -168,3 +168,21 @@ def test_generate_input_paths_filters_by_exact_step_name(
     result = generate_input_paths(_encode_input_paths(paths), skippable_steps)
 
     assert _decode_input_paths(result) == expected
+
+
+def test_outer_split_with_skipping_switch_preserves_both_branches():
+    # start -> [b1(switch) -> {c1, outer_join}, b2] -> outer_join
+    skip_if_seen = {"b1": {"c1"}}
+    skipped = _encode_input_paths(
+        [_task_path("b1"), _skipped_task_path("c1"), _task_path("b2")]
+    )
+    assert _decode_input_paths(generate_input_paths(skipped, ["b1"], skip_if_seen)) == [
+        _task_path("b1"),
+        _task_path("b2"),
+    ]
+
+    taken = _encode_input_paths([_task_path("b1"), _task_path("c1"), _task_path("b2")])
+    assert _decode_input_paths(generate_input_paths(taken, ["b1"], skip_if_seen)) == [
+        _task_path("c1"),
+        _task_path("b2"),
+    ]
