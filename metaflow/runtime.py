@@ -563,8 +563,12 @@ class NativeRuntime(object):
     @contextmanager
     def run_heartbeat(self):
         self._metadata.start_run_heartbeat(self._flow.name, self._run_id)
-        yield
-        self._metadata.stop_heartbeat()
+        try:
+            yield
+        finally:
+            # Stop the heartbeat even when the body raises: a resume that fails
+            # during cloning used to leave it running.
+            self._metadata.stop_heartbeat()
 
     def print_workflow_info(self):
         self._run_url = (
