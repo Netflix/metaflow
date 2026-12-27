@@ -186,3 +186,74 @@ def test_outer_split_with_skipping_switch_preserves_both_branches():
         _task_path("c1"),
         _task_path("b2"),
     ]
+
+
+def test_skip_map_avoids_shell_pipe_for_multi_branch_switch(mocker):
+    import subprocess
+    import sys
+
+    class TwoBranchSkipFlow(FlowSpec):
+        @step
+        def start(self):
+            self.route = "end"
+            self.next(
+                {"b1": self.b1, "b2": self.b2, "end": self.end}, condition="route"
+            )
+
+        @step
+        def b1(self):
+            self.next(self.end)
+
+        @step
+        def b2(self):
+            self.next(self.end)
+
+        @step
+        def end(self):
+            pass
+
+    mocker.patch.object(ArgoWorkflows, "_compile_workflow_template", return_value=None)
+    mocker.patch.object(ArgoWorkflows, "_compile_sensor", return_value=None)
+    argo = ArgoWorkflows(
+        name="two-branch-skip",
+        graph=TwoBranchSkipFlow._graph,
+        flow=TwoBranchSkipFlow(use_cli=False),
+        code_package_metadata={},
+        code_package_sha="sha",
+        code_package_url="s3://metaflow/two-branch-skip",
+        production_token="token",
+        metadata=None,
+        flow_datastore=None,
+        environment=None,
+        event_logger=None,
+        monitor=None,
+        username="test-user",
+    )
+    node = argo.graph["end"]
+    skippable = argo._skippable_input_steps_in_dag_order(node)
+    in_set = set(node.in_funcs)
+    seen, stack = set(), list(argo.graph["start"].out_funcs)
+    while stack:
+        cur = stack.pop()
+        if cur not in (node.name, "start") and cur not in seen:
+            seen.add(cur)
+            stack.extend(argo.graph[cur].out_funcs)
+    skip_arg = "start:%s" % "+".join(sorted(seen & in_set))
+    assert "|" not in skip_arg
+    assert skip_arg == "start:b1+b2"
+
+    encoded = _encode_input_paths(
+        [_task_path("start"), _task_path("b1"), _skipped_task_path("b2")]
+    )
+    out = subprocess.check_output(
+        [
+            sys.executable,
+            "-m",
+            "metaflow.plugins.argo.conditional_input_paths",
+            encoded,
+            ",".join(skippable),
+            skip_arg,
+        ],
+        text=True,
+    ).strip()
+    assert _decode_input_paths(out) == [_task_path("b1")]

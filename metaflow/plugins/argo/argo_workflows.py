@@ -2399,7 +2399,7 @@ class ArgoWorkflows(object):
                         if cur not in (node.name, s) and cur not in seen:
                             seen.add(cur)
                             stack.extend(self.graph[cur].out_funcs)
-                    skip_map.append("%s:%s" % (s, "|".join(sorted(seen & in_set))))
+                    skip_map.append("%s:%s" % (s, "+".join(sorted(seen & in_set))))
                 input_paths = (
                     "$(python -m metaflow.plugins.argo.conditional_input_paths %s %s %s)"
                     % (input_paths, ",".join(skippable_steps), ",".join(skip_map))

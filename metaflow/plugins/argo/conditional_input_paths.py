@@ -69,7 +69,7 @@ if __name__ == "__main__":
     skip_if_seen = None
     if len(sys.argv) > 3 and sys.argv[3]:
         skip_if_seen = {
-            s: set(filter(None, kids.split("|")))
+            s: set(filter(None, kids.split("+")))
             for s, kids in (entry.split(":", 1) for entry in sys.argv[3].split(","))
         }
 
