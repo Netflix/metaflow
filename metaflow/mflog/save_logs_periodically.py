@@ -110,7 +110,12 @@ class SaveLogsPeriodicallySidecar(object):
                             % (path, previous, current, current - previous, elapsed),
                         )
                 try:
-                    self._call_save_logs()
-                except:
-                    pass
+                    return_code = self._call_save_logs()
+                except BaseException:
+                    return_code = -1
+                if return_code:
+                    # The upload failed, so keep the sizes from before this
+                    # tick: the next one retries these bytes instead of
+                    # skipping them until the logs change again.
+                    sizes = previous_sizes
             time.sleep(update_delay(time.time() - start_time))
