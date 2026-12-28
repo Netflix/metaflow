@@ -86,3 +86,8 @@ def custom_named_card_flow():
     return _load_flow_class("custom_named_card_flow.py", "CustomNamedCardFlow")(
         use_cli=False
     )
+
+
+conditional_switch_run = pytest.fixture(scope="session")(
+    create_flow_fixture("ConditionalSwitchFlow", "conditional_switch_flow.py")
+)
