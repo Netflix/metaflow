@@ -124,7 +124,7 @@ class SaveLogsPeriodicallySidecar(object):
                     # skipping them until the logs change again.
                     sizes = previous_sizes
                     failures += 1
-                    retry_at = time.time() + min(2 ** failures, 60)
+                    retry_at = time.time() + min(2**failures, 60)
                 else:
                     failures = 0
                     retry_at = 0.0

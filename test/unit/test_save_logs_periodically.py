@@ -342,7 +342,9 @@ def test_update_loop_backs_off_between_failed_attempts(monkeypatch, mocker, tmp_
     # The clock only moves when the loop sleeps, so the backoff window stays open
     # for the next ticks: five ticks, but only one upload attempt.
     clock = {"now": 1000.0}
-    mocker.patch("metaflow.mflog.save_logs_periodically.time.sleep", side_effect=fake_sleep)
+    mocker.patch(
+        "metaflow.mflog.save_logs_periodically.time.sleep", side_effect=fake_sleep
+    )
     mocker.patch(
         "metaflow.mflog.save_logs_periodically.time.time",
         side_effect=lambda: clock["now"],
