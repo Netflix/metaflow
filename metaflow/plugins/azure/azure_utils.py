@@ -117,8 +117,8 @@ def process_exception(e):
 
     if isinstance(e, ClientAuthenticationError):
         # Final line shows the TLDR
-        # Note we assume the str(e) is never empty string (otherwise, IndexError)
-        raise MetaflowAzureAuthenticationError(msg=str(e).splitlines()[-1])
+        lines = str(e).splitlines()
+        raise MetaflowAzureAuthenticationError(msg=lines[-1] if lines else "")
     elif isinstance(e, (ResourceNotFoundError, ResourceExistsError)):
         raise MetaflowAzureResourceError(msg=str(e))
     elif isinstance(e, AzureError):  # this is the base class for all Azure SDK errors
@@ -167,8 +167,10 @@ def create_static_token_credential(token_):
             self._credential = None
 
         def get_token(self, *_scopes, **_kwargs):
-
-            if (self._cached_token.expires_on - time.time()) < 300:
+            if (
+                self._credential is None
+                and (self._cached_token.expires_on - time.time()) < 300
+            ):
                 self._credential = create_cacheable_azure_credential()
             if self._credential:
                 return self._credential.get_token(*_scopes, **_kwargs)
