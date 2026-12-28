@@ -1984,8 +1984,11 @@ class Task(object):
         # Mark the resume as done. This is called at the end of the resume flow and after
         # the _parameters step was successfully cloned, so we need to 'dangerously' save
         # this done file, but the risk should be minimal.
+        # The state key goes first: the two entries are written one after the
+        # other, so a partial write leaves the older marker behind rather than
+        # an older state that a follower would read first.
         self._ds._dangerous_save_metadata_post_done(
-            {"_resume_done": True, "_resume_state": "done"}, add_attempt=False
+            {"_resume_state": "done", "_resume_done": True}, add_attempt=False
         )
 
     def mark_resume_failed(self, error):
@@ -1997,7 +2000,7 @@ class Task(object):
         # The leader is about to raise, so write the marker first: followers poll
         # for _resume_done and would wait for ever otherwise.
         self._ds._dangerous_save_metadata_post_done(
-            {"_resume_failed": str(error), "_resume_state": "failed"},
+            {"_resume_state": "failed", "_resume_failed": str(error)},
             add_attempt=False,
         )
 

@@ -142,3 +142,8 @@ def test_marking_the_resume_publishes_the_state_key():
     assert saved[0]["_resume_state"] == "done"
     assert saved[1]["_resume_state"] == "failed"
     assert saved[1]["_resume_failed"] == "datastore unavailable"
+    # The entries are written one after the other, so the state key has to be
+    # the first one: a partial write then leaves the older marker behind, not
+    # an older state that a follower would read as the current one.
+    assert list(saved[0])[0] == "_resume_state"
+    assert list(saved[1])[0] == "_resume_state"
