@@ -888,6 +888,22 @@ class MetaflowCode(object):
         return self._info
 
     @property
+    def git(self) -> Dict[str, Any]:
+        """
+        Git repository details recorded when the code package was built.
+
+        Returns
+        -------
+        Dict[str, Any]
+            Keys `repo_url`, `branch_name`, `commit_sha` and `has_uncommitted_changes`.
+            Empty if the flow was not run from a git repository.
+        """
+        # Only the git keys: `info` also holds unrelated environment fields
+        keys = ("repo_url", "branch_name", "commit_sha", "has_uncommitted_changes")
+        info = self._info or {}
+        return {key: info[key] for key in keys if key in info}
+
+    @property
     def flowspec(self) -> str:
         """
         Source code of the Python file containing the FlowSpec.
