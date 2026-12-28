@@ -1829,15 +1829,16 @@ class Task(object):
                             self.run_id, self.step, self.task_id
                         )
 
-                        # Check if resume is complete. Resume leader will write the done file.
-                        self._resume_done = ds.has_metadata(
-                            "_resume_done", add_attempt=False
-                        )
+                        # Check if resume is complete. Resume leader will write the
+                        # state key; a leader from an older version only wrote the
+                        # two markers, which this reads in the same way.
+                        state = self._read_resume_state(ds)
+                        self._resume_done = state == "done"
 
                         if self._resume_done:
                             break
 
-                        if ds.has_metadata("_resume_failed", add_attempt=False):
+                        if state == "failed":
                             raise RuntimeError(
                                 "The resume leader failed while cloning %s/%s, so "
                                 "this task cannot continue. See the leader's log."
@@ -1951,6 +1952,23 @@ class Task(object):
         ), "Only _parameters step can check resume leader."
         return self._is_resume_leader
 
+    def _read_resume_state(self, ds):
+        """Return "done", "failed" or None for a follower waiting on the leader.
+
+        The leader publishes one state key, so a marker left behind by an
+        earlier attempt of the same run cannot mask a later one: a retry that
+        succeeds overwrites "failed" with "done", and a failure after a success
+        overwrites it the other way round. A leader that does not write the key
+        is an older version, so fall back to the markers it does write.
+        """
+        state = ds.load_metadata(["_resume_state"], add_attempt=False)["_resume_state"]
+        if state is None:
+            if ds.has_metadata("_resume_done", add_attempt=False):
+                return "done"
+            if ds.has_metadata("_resume_failed", add_attempt=False):
+                return "failed"
+        return state
+
     def resume_done(self):
         assert (
             self.step == "_parameters"
@@ -1967,7 +1985,7 @@ class Task(object):
         # the _parameters step was successfully cloned, so we need to 'dangerously' save
         # this done file, but the risk should be minimal.
         self._ds._dangerous_save_metadata_post_done(
-            {"_resume_done": True}, add_attempt=False
+            {"_resume_done": True, "_resume_state": "done"}, add_attempt=False
         )
 
     def mark_resume_failed(self, error):
@@ -1979,7 +1997,8 @@ class Task(object):
         # The leader is about to raise, so write the marker first: followers poll
         # for _resume_done and would wait for ever otherwise.
         self._ds._dangerous_save_metadata_post_done(
-            {"_resume_failed": str(error)}, add_attempt=False
+            {"_resume_failed": str(error), "_resume_state": "failed"},
+            add_attempt=False,
         )
 
     def _get_task_id(self, task_id):
