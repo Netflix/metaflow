@@ -70,6 +70,27 @@ def test_static_token_credential_caches_fallback_credential(monkeypatch):
     assert fallback_cred.get_token.call_count == 2
 
 
+def test_static_token_credential_resets_fallback_on_error(monkeypatch):
+    _stub_azure_modules(monkeypatch)
+    monkeypatch.setattr(azure_utils.time, "time", lambda: 1000.0)
+
+    bad_cred = MagicMock()
+    bad_cred.get_token.side_effect = RuntimeError("provider expired")
+    good_token = types.SimpleNamespace(token="recovered", expires_on=5000.0)
+    good_cred = MagicMock()
+    good_cred.get_token.return_value = good_token
+    create_cred = MagicMock(side_effect=[bad_cred, good_cred])
+    monkeypatch.setattr(azure_utils, "create_cacheable_azure_credential", create_cred)
+
+    expiring_token = types.SimpleNamespace(token="old", expires_on=1100.0)
+    cred = azure_utils.create_static_token_credential(expiring_token)
+
+    with pytest.raises(RuntimeError, match="provider expired"):
+        cred.get_token("scope")
+    assert cred.get_token("scope") is good_token
+    assert create_cred.call_count == 2
+
+
 def test_process_exception_handles_empty_client_auth_error(monkeypatch):
     client_auth_error = _stub_azure_modules(monkeypatch)
 

@@ -173,7 +173,11 @@ def create_static_token_credential(token_):
             ):
                 self._credential = create_cacheable_azure_credential()
             if self._credential:
-                return self._credential.get_token(*_scopes, **_kwargs)
+                try:
+                    return self._credential.get_token(*_scopes, **_kwargs)
+                except Exception:
+                    self._credential = None
+                    raise
             return self._cached_token
 
         # This object will be stored within a BlobServiceClient object.
