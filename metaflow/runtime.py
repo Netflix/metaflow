@@ -403,6 +403,9 @@ class NativeRuntime(object):
         self._clone_run_id = clone_run_id
         self._clone_only = clone_only
         self._cloned_tasks = []
+        # (step_name, task_id, error) for every task that failed to clone. A
+        # resume that leaves a task behind must fail instead of finishing.
+        self._clone_failures = []
         self._ran_or_scheduled_task_index = set()
         self._reentrant = reentrant
         self._run_url = None
@@ -560,8 +563,12 @@ class NativeRuntime(object):
     @contextmanager
     def run_heartbeat(self):
         self._metadata.start_run_heartbeat(self._flow.name, self._run_id)
-        yield
-        self._metadata.stop_heartbeat()
+        try:
+            yield
+        finally:
+            # Stop the heartbeat even when the body raises: a resume that fails
+            # during cloning used to leave it running.
+            self._metadata.stop_heartbeat()
 
     def print_workflow_info(self):
         self._run_url = (
@@ -655,6 +662,33 @@ class NativeRuntime(object):
                     self._flow.name, self._clone_run_id, step_name, task_id, str(e)
                 )
             )
+            self._clone_failures.append((step_name, task_id, e))
+
+    def _raise_on_clone_failures(self):
+        """Fail the resume if any task could not be cloned."""
+        if not self._clone_failures:
+            return
+        step_name, task_id, error = self._clone_failures[0]
+        message = (
+            "Cloning %d task(s) from %s failed, so the resumed run is incomplete. "
+            "First failure: %s/%s: %s"
+            % (
+                len(self._clone_failures),
+                self._clone_run_id,
+                step_name,
+                task_id,
+                error,
+            )
+        )
+        # Tell the followers before raising: they wait for _resume_done, which is
+        # only written on success, and would otherwise poll for ever.
+        params_task = getattr(self, "_params_task", None)
+        if params_task is not None:
+            try:
+                params_task.mark_resume_failed(message)
+            except Exception:
+                pass
+        raise RuntimeError(message)
 
     def clone_original_run(self, generate_task_obj=False, verbose=True):
         self._logger(
@@ -786,6 +820,7 @@ class NativeRuntime(object):
                 ) in inputs
             ]
             _, _ = futures.wait(all_tasks)
+        self._raise_on_clone_failures()
         self._logger(
             "{}/{} cloned!".format(self._flow.name, self._clone_run_id), system_msg=True
         )
@@ -1794,13 +1829,21 @@ class Task(object):
                             self.run_id, self.step, self.task_id
                         )
 
-                        # Check if resume is complete. Resume leader will write the done file.
-                        self._resume_done = ds.has_metadata(
-                            "_resume_done", add_attempt=False
-                        )
+                        # Check if resume is complete. Resume leader will write the
+                        # state key; a leader from an older version only wrote the
+                        # two markers, which this reads in the same way.
+                        state = self._read_resume_state(ds)
+                        self._resume_done = state == "done"
 
                         if self._resume_done:
                             break
+
+                        if state == "failed":
+                            raise RuntimeError(
+                                "The resume leader failed while cloning %s/%s, so "
+                                "this task cannot continue. See the leader's log."
+                                % (self.run_id, self.step)
+                            )
 
                         self.log(
                             "Waiting for resume leader to complete. Sleeping for %ds..."
@@ -1909,6 +1952,23 @@ class Task(object):
         ), "Only _parameters step can check resume leader."
         return self._is_resume_leader
 
+    def _read_resume_state(self, ds):
+        """Return "done", "failed" or None for a follower waiting on the leader.
+
+        The leader publishes one state key, so a marker left behind by an
+        earlier attempt of the same run cannot mask a later one: a retry that
+        succeeds overwrites "failed" with "done", and a failure after a success
+        overwrites it the other way round. A leader that does not write the key
+        is an older version, so fall back to the markers it does write.
+        """
+        state = ds.load_metadata(["_resume_state"], add_attempt=False)["_resume_state"]
+        if state is None:
+            if ds.has_metadata("_resume_done", add_attempt=False):
+                return "done"
+            if ds.has_metadata("_resume_failed", add_attempt=False):
+                return "failed"
+        return state
+
     def resume_done(self):
         assert (
             self.step == "_parameters"
@@ -1924,8 +1984,24 @@ class Task(object):
         # Mark the resume as done. This is called at the end of the resume flow and after
         # the _parameters step was successfully cloned, so we need to 'dangerously' save
         # this done file, but the risk should be minimal.
+        # The state key goes first: the two entries are written one after the
+        # other, so a partial write leaves the older marker behind rather than
+        # an older state that a follower would read first.
         self._ds._dangerous_save_metadata_post_done(
-            {"_resume_done": True}, add_attempt=False
+            {"_resume_state": "done", "_resume_done": True}, add_attempt=False
+        )
+
+    def mark_resume_failed(self, error):
+        assert (
+            self.step == "_parameters"
+        ), "Only _parameters step can mark a resume as failed."
+        assert self.is_resume_leader(), "Only the resume leader can mark it."
+
+        # The leader is about to raise, so write the marker first: followers poll
+        # for _resume_done and would wait for ever otherwise.
+        self._ds._dangerous_save_metadata_post_done(
+            {"_resume_state": "failed", "_resume_failed": str(error)},
+            add_attempt=False,
         )
 
     def _get_task_id(self, task_id):
