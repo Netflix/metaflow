@@ -1,3 +1,5 @@
+import json
+
 from metaflow.plugins.metadata_providers.local import LocalMetadataProvider
 
 
@@ -67,3 +69,31 @@ def test_filter_tasks_by_metadata_does_not_match_prefixes(monkeypatch):
     assert filter_for("middle:1,.*") == ["Flow/run/middle/4"]
     # and the match-all pattern keeps returning everything
     assert len(filter_for(".*")) == len(paths)
+
+
+def test_tag_mutation_keeps_created_at(tmp_path, monkeypatch):
+    # Tag changes must not reset ts_epoch (created_at) or user_name.
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    original = {
+        "flow_id": "Flow",
+        "run_number": "1",
+        "user_name": "alice",
+        "tags": ["a"],
+        "system_tags": [],
+        "ts_epoch": 1000,
+    }
+    (run_dir / "_self.json").write_text(json.dumps(original))
+    monkeypatch.setattr(
+        LocalMetadataProvider,
+        "_create_and_get_metadir",
+        classmethod(lambda cls, **kwargs: str(run_dir)),
+    )
+
+    LocalMetadataProvider._persist_tags_for_run("Flow", "1", {"a", "b"}, {"sys"})
+
+    saved = json.loads((run_dir / "_self.json").read_text())
+    assert saved["ts_epoch"] == 1000
+    assert saved["user_name"] == "alice"
+    assert sorted(saved["tags"]) == ["a", "b"]
+    assert saved["system_tags"] == ["sys"]
