@@ -6,7 +6,7 @@ from threading import Thread
 
 from metaflow.sidecar import MessageTypes
 from metaflow.util import to_unicode
-from . import update_delay, BASH_SAVE_LOGS_ARGS, TASK_LOG_SOURCE
+from . import update_delay, MIN_UPDATE_DELAY, BASH_SAVE_LOGS_ARGS, TASK_LOG_SOURCE
 from .mflog import decorate
 
 UPLOADER_DIAGNOSTICS_FALLBACK = "uploader_diagnostics_fallback"
@@ -94,9 +94,14 @@ class SaveLogsPeriodicallySidecar(object):
         FILES = [os.environ["MFLOG_STDOUT"], os.environ["MFLOG_STDERR"]]
         start_time = time.time()
         sizes = [0 for _ in FILES]
+        # A failure keeps the bytes for the next tick, so back off between
+        # attempts: the tick interval is small early in a run, and a datastore
+        # that stays down would otherwise be retried many times a second.
+        failures = 0
+        retry_at = 0.0
         while self.is_alive:
             new_sizes = list(map(_file_size, FILES))
-            if new_sizes != sizes:
+            if new_sizes != sizes and time.time() >= retry_at:
                 previous_sizes = sizes
                 sizes = new_sizes
                 if self._enable_debug_logs:
@@ -110,7 +115,23 @@ class SaveLogsPeriodicallySidecar(object):
                             % (path, previous, current, current - previous, elapsed),
                         )
                 try:
-                    self._call_save_logs()
-                except:
-                    pass
-            time.sleep(update_delay(time.time() - start_time))
+                    return_code = self._call_save_logs()
+                except BaseException:
+                    return_code = -1
+                if return_code:
+                    # The upload failed, so keep the sizes from before this
+                    # tick: the next one retries these bytes instead of
+                    # skipping them until the logs change again.
+                    sizes = previous_sizes
+                    failures += 1
+                    retry_at = time.time() + min(2**failures, 60)
+                else:
+                    failures = 0
+                    retry_at = 0.0
+            delay = update_delay(time.time() - start_time)
+            if retry_at:
+                # A pending retry comes due sooner than the next tick would:
+                # wake up for it instead of sleeping the whole interval, and
+                # keep a floor so the loop cannot spin.
+                delay = min(delay, max(retry_at - time.time(), MIN_UPDATE_DELAY))
+            time.sleep(delay)

@@ -271,3 +271,125 @@ def test_call_save_logs_confirms_absence_of_logs_when_child_crashes(
     assert returncode == -9
     assert _read_uploader_messages(uploader_log) == []
     process.communicate.assert_called_once_with()
+
+
+def test_update_loop_retries_after_a_failed_save_logs(monkeypatch, mocker, tmp_path):
+    stdout = tmp_path / "stdout"
+    stderr = tmp_path / "stderr"
+    stdout.write_bytes(b"out\n")
+    stderr.write_bytes(b"err\n")
+    monkeypatch.setenv("MFLOG_STDOUT", str(stdout))
+    monkeypatch.setenv("MFLOG_STDERR", str(stderr))
+    monkeypatch.delenv("PERIODICAL_UPLOADER_LOG_PATH", raising=False)
+    sidecar = _new_sidecar(False)
+    sidecar.is_alive = True
+    calls = []
+
+    def fake_save_logs():
+        calls.append(1)
+        return 1 if len(calls) == 1 else 0
+
+    sidecar._call_save_logs = fake_save_logs
+    ticks = []
+
+    clock = {"now": 100.0}
+
+    def fake_sleep(seconds):
+        ticks.append(1)
+        clock["now"] += seconds + 5
+        if len(ticks) >= 2:
+            sidecar.is_alive = False
+
+    mocker.patch(
+        "metaflow.mflog.save_logs_periodically.time.sleep", side_effect=fake_sleep
+    )
+    mocker.patch(
+        "metaflow.mflog.save_logs_periodically.time.time",
+        side_effect=lambda: clock["now"],
+    )
+
+    sidecar._update_loop()
+
+    # The log files never grow, so a second call can only come from the failed
+    # upload being retried instead of its bytes being skipped.
+    assert len(calls) == 2
+
+
+def test_update_loop_backs_off_between_failed_attempts(monkeypatch, mocker, tmp_path):
+    stdout = tmp_path / "stdout"
+    stderr = tmp_path / "stderr"
+    stdout.write_bytes(b"out\n")
+    stderr.write_bytes(b"err\n")
+    monkeypatch.setenv("MFLOG_STDOUT", str(stdout))
+    monkeypatch.setenv("MFLOG_STDERR", str(stderr))
+    monkeypatch.delenv("PERIODICAL_UPLOADER_LOG_PATH", raising=False)
+    sidecar = _new_sidecar(False)
+    sidecar.is_alive = True
+    calls = []
+
+    def always_fail():
+        calls.append(1)
+        return 1
+
+    sidecar._call_save_logs = always_fail
+    ticks = []
+
+    def fake_sleep(_):
+        ticks.append(1)
+        if len(ticks) >= 5:
+            sidecar.is_alive = False
+
+    # The clock only moves when the loop sleeps, so the backoff window stays open
+    # for the next ticks: five ticks, but only one upload attempt.
+    clock = {"now": 1000.0}
+    mocker.patch(
+        "metaflow.mflog.save_logs_periodically.time.sleep", side_effect=fake_sleep
+    )
+    mocker.patch(
+        "metaflow.mflog.save_logs_periodically.time.time",
+        side_effect=lambda: clock["now"],
+    )
+
+    sidecar._update_loop()
+
+    assert len(ticks) == 5
+    assert len(calls) == 1
+
+
+def test_update_loop_wakes_up_for_a_pending_retry(monkeypatch, mocker, tmp_path):
+    stdout = tmp_path / "stdout"
+    stderr = tmp_path / "stderr"
+    stdout.write_bytes(b"out\n")
+    stderr.write_bytes(b"err\n")
+    monkeypatch.setenv("MFLOG_STDOUT", str(stdout))
+    monkeypatch.setenv("MFLOG_STDERR", str(stderr))
+    monkeypatch.delenv("PERIODICAL_UPLOADER_LOG_PATH", raising=False)
+    sidecar = _new_sidecar(False)
+    sidecar.is_alive = True
+    sidecar._call_save_logs = lambda: 1
+
+    sleeps = []
+
+    def fake_sleep(seconds):
+        sleeps.append(seconds)
+        sidecar.is_alive = False
+
+    clock = {"now": 1000.0}
+    # Late in a run the tick interval is far longer than the retry deadline, so
+    # the loop has to wake up for the retry instead of for the next tick.
+    mocker.patch(
+        "metaflow.mflog.save_logs_periodically.update_delay", return_value=30.0
+    )
+    mocker.patch(
+        "metaflow.mflog.save_logs_periodically.time.sleep", side_effect=fake_sleep
+    )
+    mocker.patch(
+        "metaflow.mflog.save_logs_periodically.time.time",
+        side_effect=lambda: clock["now"],
+    )
+
+    sidecar._update_loop()
+
+    # One failure schedules the next attempt two seconds out, which is sooner
+    # than the thirty-second tick the loop would otherwise sleep for.
+    assert sleeps == [2.0]
