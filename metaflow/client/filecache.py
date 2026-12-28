@@ -313,15 +313,28 @@ class FileCache(object):
         self._objects = sorted(objects, reverse=False)
 
     @staticmethod
-    def flow_ds_id(ds_type, ds_root, flow_name):
+    def _sanitize_root(ds_root):
+        # The readable part alone is ambiguous: replacing "/" with "_" makes
+        # s3://bkt/a_/b and s3://bkt/a/_b identical. Append a digest of the exact
+        # root so distinct roots always get distinct ids, keep the readable part
+        # short enough for a filename, and change the shape of the id so entries
+        # written by the old encoding are never read back as if they were new.
         p = urlparse(ds_root)
-        sanitized_root = (p.netloc + p.path).replace("/", "_")
+        root = p.netloc + p.path
+        readable = root.replace("/", "_")[:48]
+        # surrogateescape keeps a local path that is not valid UTF-8 (os.fsdecode
+        # of arbitrary bytes) encodable instead of raising.
+        digest = sha1(root.encode("utf-8", "surrogateescape")).hexdigest()[:10]
+        return "%s_%s" % (readable, digest)
+
+    @staticmethod
+    def flow_ds_id(ds_type, ds_root, flow_name):
+        sanitized_root = FileCache._sanitize_root(ds_root)
         return ".".join([ds_type, sanitized_root, flow_name])
 
     @staticmethod
     def task_ds_id(ds_type, ds_root, flow_name, run_id, step_name, task_id, attempt):
-        p = urlparse(ds_root)
-        sanitized_root = (p.netloc + p.path).replace("/", "_")
+        sanitized_root = FileCache._sanitize_root(ds_root)
         return ".".join(
             [
                 ds_type,
