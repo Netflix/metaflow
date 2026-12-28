@@ -29,6 +29,8 @@ def host(mocker, monkeypatch):
         # Silicon) reports "aarch64"; some kernels report "arm64".
         ("Linux", "aarch64", _64_BIT_MAXSIZE, "linux-aarch64"),
         ("Linux", "arm64", _64_BIT_MAXSIZE, "linux-aarch64"),
+        # A 32-bit interpreter on a 64-bit ARM kernel keeps its old result.
+        ("Linux", "aarch64", _32_BIT_MAXSIZE, "linux-32"),
         ("Darwin", "arm64", _64_BIT_MAXSIZE, "osx-arm64"),
         ("Darwin", "x86_64", _64_BIT_MAXSIZE, "osx-64"),
     ],
@@ -37,6 +39,7 @@ def host(mocker, monkeypatch):
         "linux-i686",
         "linux-aarch64",
         "linux-arm64",
+        "linux-aarch64-32bit-python",
         "darwin-arm64",
         "darwin-x86_64",
     ],

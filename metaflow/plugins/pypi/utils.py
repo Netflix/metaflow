@@ -28,10 +28,10 @@ def conda_platform():
     # Returns the conda platform for the Python interpreter
     _32_bit_interpreter = sys.maxsize <= 2**32
     if platform.system() == "Linux":
-        if platform.machine() in ("aarch64", "arm64"):
-            return "linux-aarch64"
-        elif _32_bit_interpreter:
+        if _32_bit_interpreter:
             return "linux-32"
+        elif platform.machine() in ("aarch64", "arm64"):
+            return "linux-aarch64"
         else:
             return "linux-64"
     elif platform.system() == "Darwin":
