@@ -75,6 +75,22 @@ class TestPandasDataframeConversion(unittest.TestCase):
         )
         self.assertEqual(len(rendered["data"]), len(df))
 
+    def test_missing_values_keep_the_column(self):
+        """A missing value shows as "null" without losing the other values."""
+        df = pd.DataFrame(
+            {
+                "count": pd.array([1, None], dtype="Int64"),
+                "label": pd.Categorical(["cat", None]),
+                "all_missing": pd.array([None, None], dtype="Int64"),
+            }
+        )
+        rendered = Table.from_dataframe(df).render()
+
+        self.assertEqual(
+            rendered["data"],
+            [[0, "1", "cat", "null"], [1, "null", "null", "null"]],
+        )
+
 
 class TestFromDataframeDoesNotMutateInput(unittest.TestCase):
     """Table.from_dataframe must not modify the caller's DataFrame."""
