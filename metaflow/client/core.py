@@ -2147,7 +2147,12 @@ class Step(MetaflowObject):
             flow, run, _ = self.path_components
             for node_name, attributes in graph_info["steps"].items():
                 if self.id in attributes["next"]:
-                    yield Step(f"{flow}/{run}/{node_name}", _namespace_check=False)
+                    try:
+                        yield Step(f"{flow}/{run}/{node_name}", _namespace_check=False)
+                    except MetaflowNotFound:
+                        # The step is in the graph but did not run, for example
+                        # a conditional branch that was not taken.
+                        continue
 
     @property
     def child_steps(self) -> Iterator["Step"]:
@@ -2165,7 +2170,12 @@ class Step(MetaflowObject):
         if self.id != end_step:
             flow, run, _ = self.path_components
             for next_step in graph_info["steps"][self.id]["next"]:
-                yield Step(f"{flow}/{run}/{next_step}", _namespace_check=False)
+                try:
+                    yield Step(f"{flow}/{run}/{next_step}", _namespace_check=False)
+                except MetaflowNotFound:
+                    # The step is in the graph but did not run, for example
+                    # a conditional branch that was not taken.
+                    continue
 
 
 class Run(MetaflowObject):

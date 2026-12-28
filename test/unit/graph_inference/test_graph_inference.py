@@ -184,6 +184,21 @@ def test_branch_merge_has_two_parents(custom_branch_run):
 
 
 # ---------------------------------------------------------------------------
+# Conditional switch flow (only the "fast" branch runs)
+# ---------------------------------------------------------------------------
+
+
+def test_conditional_switch_child_steps_skip_untaken_branch(conditional_switch_run):
+    children = [step.id for step in conditional_switch_run["start"].child_steps]
+    assert children == ["fast"]
+
+
+def test_conditional_switch_parent_steps_skip_untaken_branch(conditional_switch_run):
+    parents = [step.id for step in conditional_switch_run["merge"].parent_steps]
+    assert parents == ["fast"]
+
+
+# ---------------------------------------------------------------------------
 # Trigger integration
 # ---------------------------------------------------------------------------
 
