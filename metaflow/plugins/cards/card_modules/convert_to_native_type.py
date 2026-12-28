@@ -364,7 +364,6 @@ class TaskToDict:
             "float64": lambda x: x,
             "bool": lambda x: x,
             "object": lambda x: truncate_long_objects(x.fillna("null")),
-            "category": truncate_long_objects,
         }
 
         partial_type_name_match_parsers = {
@@ -399,7 +398,7 @@ class TaskToDict:
                 parsed_col = _match_partial_type()
                 if parsed_col is not None:
                     return parsed_col.fillna("null")
-            return truncate_long_objects(column_object.fillna("null"))
+            return truncate_long_objects(column_object.astype("string").fillna("null"))
         except ValueError as e:
             return "Unsupported type: {0}".format(col_type)
         except TypeError as e:
