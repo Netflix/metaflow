@@ -354,3 +354,42 @@ def test_update_loop_backs_off_between_failed_attempts(monkeypatch, mocker, tmp_
 
     assert len(ticks) == 5
     assert len(calls) == 1
+
+
+def test_update_loop_wakes_up_for_a_pending_retry(monkeypatch, mocker, tmp_path):
+    stdout = tmp_path / "stdout"
+    stderr = tmp_path / "stderr"
+    stdout.write_bytes(b"out\n")
+    stderr.write_bytes(b"err\n")
+    monkeypatch.setenv("MFLOG_STDOUT", str(stdout))
+    monkeypatch.setenv("MFLOG_STDERR", str(stderr))
+    monkeypatch.delenv("PERIODICAL_UPLOADER_LOG_PATH", raising=False)
+    sidecar = _new_sidecar(False)
+    sidecar.is_alive = True
+    sidecar._call_save_logs = lambda: 1
+
+    sleeps = []
+
+    def fake_sleep(seconds):
+        sleeps.append(seconds)
+        sidecar.is_alive = False
+
+    clock = {"now": 1000.0}
+    # Late in a run the tick interval is far longer than the retry deadline, so
+    # the loop has to wake up for the retry instead of for the next tick.
+    mocker.patch(
+        "metaflow.mflog.save_logs_periodically.update_delay", return_value=30.0
+    )
+    mocker.patch(
+        "metaflow.mflog.save_logs_periodically.time.sleep", side_effect=fake_sleep
+    )
+    mocker.patch(
+        "metaflow.mflog.save_logs_periodically.time.time",
+        side_effect=lambda: clock["now"],
+    )
+
+    sidecar._update_loop()
+
+    # One failure schedules the next attempt two seconds out, which is sooner
+    # than the thirty-second tick the loop would otherwise sleep for.
+    assert sleeps == [2.0]

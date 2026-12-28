@@ -6,7 +6,7 @@ from threading import Thread
 
 from metaflow.sidecar import MessageTypes
 from metaflow.util import to_unicode
-from . import update_delay, BASH_SAVE_LOGS_ARGS, TASK_LOG_SOURCE
+from . import update_delay, MIN_UPDATE_DELAY, BASH_SAVE_LOGS_ARGS, TASK_LOG_SOURCE
 from .mflog import decorate
 
 UPLOADER_DIAGNOSTICS_FALLBACK = "uploader_diagnostics_fallback"
@@ -128,4 +128,10 @@ class SaveLogsPeriodicallySidecar(object):
                 else:
                     failures = 0
                     retry_at = 0.0
-            time.sleep(update_delay(time.time() - start_time))
+            delay = update_delay(time.time() - start_time)
+            if retry_at:
+                # A pending retry comes due sooner than the next tick would:
+                # wake up for it instead of sleeping the whole interval, and
+                # keep a floor so the loop cannot spin.
+                delay = min(delay, max(retry_at - time.time(), MIN_UPDATE_DELAY))
+            time.sleep(delay)
