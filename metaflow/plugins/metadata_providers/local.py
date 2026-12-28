@@ -484,15 +484,12 @@ class LocalMetadataProvider(MetadataProvider):
             raise MetaflowInternalError(
                 msg="Could not verify Run existence on disk - missing %s" % selfname
             )
-        cls._save_meta(
-            subpath,
-            {
-                "_self": MetadataProvider._run_to_json_static(
-                    flow_id, run_id=run_id, tags=tags, sys_tags=system_tags
-                )
-            },
-            allow_overwrite=True,
-        )
+        # Rebuilding the whole payload would reset ts_epoch (the run's created_at),
+        # so keep the stored file and change only the tag fields.
+        run_json = cls._read_json_file(selfname)
+        run_json["tags"] = list(tags) if tags else []
+        run_json["system_tags"] = list(system_tags) if system_tags else []
+        cls._save_meta(subpath, {"_self": run_json}, allow_overwrite=True)
 
     def _ensure_meta(
         self, obj_type, run_id, step_name, task_id, tags=None, sys_tags=None
