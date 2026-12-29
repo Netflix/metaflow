@@ -271,3 +271,45 @@ def test_call_save_logs_confirms_absence_of_logs_when_child_crashes(
     assert returncode == -9
     assert _read_uploader_messages(uploader_log) == []
     process.communicate.assert_called_once_with()
+
+
+def _run_update_loop_ticks(monkeypatch, mocker, tmp_path, ticks, side_effect):
+    stdout = tmp_path / "stdout"
+    stderr = tmp_path / "stderr"
+    stdout.write_bytes(b"out\n")
+    stderr.write_bytes(b"err\n")
+    monkeypatch.setenv("MFLOG_STDOUT", str(stdout))
+    monkeypatch.setenv("MFLOG_STDERR", str(stderr))
+    sidecar = _new_sidecar(False)
+    sidecar.is_alive = True
+    remaining = {"n": ticks}
+
+    def stop_after_ticks(_):
+        remaining["n"] -= 1
+        if remaining["n"] == 0:
+            sidecar.is_alive = False
+
+    mocker.patch(
+        "metaflow.mflog.save_logs_periodically.time.sleep",
+        side_effect=stop_after_ticks,
+    )
+    mocker.patch("metaflow.mflog.save_logs_periodically.time.time", return_value=100)
+    call_save_logs = mocker.patch.object(
+        sidecar, "_call_save_logs", side_effect=side_effect
+    )
+    sidecar._update_loop()
+    return call_save_logs
+
+
+def test_update_loop_retries_after_nonzero_returncode(monkeypatch, mocker, tmp_path):
+    call_save_logs = _run_update_loop_ticks(
+        monkeypatch, mocker, tmp_path, ticks=3, side_effect=[-9, 0]
+    )
+    assert call_save_logs.call_count == 2
+
+
+def test_update_loop_retries_after_exception(monkeypatch, mocker, tmp_path):
+    call_save_logs = _run_update_loop_ticks(
+        monkeypatch, mocker, tmp_path, ticks=3, side_effect=[OSError("boom"), 0]
+    )
+    assert call_save_logs.call_count == 2
