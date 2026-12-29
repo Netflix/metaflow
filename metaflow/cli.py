@@ -61,12 +61,14 @@ def _origin_run_id_from_args(args):
     Returns None when the option is not present, so the caller can fall back to the
     latest run.
     """
+    run_id = None
     for i, arg in enumerate(args):
         if arg == "--origin-run-id":
-            return args[i + 1] if i + 1 < len(args) else None
-        if arg.startswith("--origin-run-id="):
-            return arg.split("=", 1)[1]
-    return None
+            run_id = args[i + 1] if i + 1 < len(args) else None
+        elif arg.startswith("--origin-run-id="):
+            run_id = arg.split("=", 1)[1]
+    # The last occurrence wins, which is what click does for a single-value option
+    return run_id
 
 
 def echo_dev_null(*args, **kwargs):
