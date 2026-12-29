@@ -2,6 +2,7 @@ from __future__ import print_function
 
 import json
 import os
+import re
 import tarfile
 from collections import namedtuple
 from collections.abc import Mapping
@@ -1241,8 +1242,22 @@ class Task(MetaflowObject):
             task_pathspecs = self._metaflow.metadata.filter_tasks_by_metadata(
                 flow_id, run_id, step, metadata_key, metadata_pattern
             )
+            matched = False
             for task_pathspec in task_pathspecs:
+                matched = True
                 yield task_pathspec
+            if not matched:
+                # Tasks cloned into this run by `resume` only carry their origin
+                # metadata, so a query on the metadata service cannot see their
+                # `foreach-execution-path`: it is inherited from the origin task.
+                # Resolve those through the task objects instead, see #3591.
+                step_obj = Step(
+                    "/".join((flow_id, run_id, step)), _namespace_check=False
+                )
+                for task in step_obj:
+                    value = task.metadata_dict.get(metadata_key)
+                    if value is not None and re.search(metadata_pattern, value):
+                        yield task.pathspec
 
     @staticmethod
     def _get_previous_steps(graph_info, step_name):
