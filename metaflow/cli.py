@@ -53,6 +53,22 @@ LOGGER_COLOR = "green"
 LOGGER_BAD_COLOR = "red"
 
 
+def _origin_run_id_from_args(args):
+    """
+    Return the run id given with --origin-run-id, in either the space-separated form
+    (--origin-run-id ID) or the '=' form (--origin-run-id=ID).
+
+    Returns None when the option is not present, so the caller can fall back to the
+    latest run.
+    """
+    for i, arg in enumerate(args):
+        if arg == "--origin-run-id":
+            return args[i + 1] if i + 1 < len(args) else None
+        if arg.startswith("--origin-run-id="):
+            return arg.split("=", 1)[1]
+    return None
+
+
 def echo_dev_null(*args, **kwargs):
     pass
 
@@ -421,14 +437,8 @@ def start(
                 "Cannot specify --config or --config-value with 'resume'"
             )
         # We now load the config artifacts from the original run id
-        run_id = None
-        try:
-            idx = ctx.saved_args.index("--origin-run-id")
-        except ValueError:
-            idx = -1
-        if idx >= 0:
-            run_id = ctx.saved_args[idx + 1]
-        else:
+        run_id = _origin_run_id_from_args(ctx.saved_args)
+        if run_id is None:
             run_id = get_latest_run_id(ctx.obj.echo, ctx.obj.flow.name)
         if run_id is None:
             raise CommandException(
