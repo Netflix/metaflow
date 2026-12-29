@@ -119,6 +119,22 @@ def logger(body="", system_msg=False, head="", bad=False, timestamp=True, nl=Tru
     click.secho(body, bold=system_msg, fg=LOGGER_BAD_COLOR if bad else None, nl=nl)
 
 
+def _origin_run_id_from_saved_args(saved_args):
+    """Return the value of --origin-run-id in the raw CLI arguments, or None.
+
+    Both ``--origin-run-id <id>`` and ``--origin-run-id=<id>`` are accepted by
+    Click, but the configs of a resumed run are loaded before the subcommand is
+    parsed, from the raw arguments, so both spellings have to be handled here.
+    """
+    option = "--origin-run-id"
+    for index, arg in enumerate(saved_args):
+        if arg == option:
+            return saved_args[index + 1] if index + 1 < len(saved_args) else None
+        if arg.startswith(option + "="):
+            return arg[len(option) + 1 :] or None
+    return None
+
+
 @click.group(
     cls=LazyGroup,
     lazy_subcommands={
@@ -421,14 +437,8 @@ def start(
                 "Cannot specify --config or --config-value with 'resume'"
             )
         # We now load the config artifacts from the original run id
-        run_id = None
-        try:
-            idx = ctx.saved_args.index("--origin-run-id")
-        except ValueError:
-            idx = -1
-        if idx >= 0:
-            run_id = ctx.saved_args[idx + 1]
-        else:
+        run_id = _origin_run_id_from_saved_args(ctx.saved_args)
+        if run_id is None:
             run_id = get_latest_run_id(ctx.obj.echo, ctx.obj.flow.name)
         if run_id is None:
             raise CommandException(
