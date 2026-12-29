@@ -169,3 +169,40 @@ def test_extras_order_does_not_change_package_key():
     second = requirements_txt_parser("requests[security,socks]>=2\n")
 
     assert first["packages"] == second["packages"]
+
+
+def test_duplicate_package_constraints_are_combined():
+    # Same package listed twice with extras in a different order maps to
+    # one key; both bounds must survive instead of the last line winning.
+    result = requirements_txt_parser("pkg[a,b]<3\npkg[b,a]>=2\n")
+    assert result["packages"] == {"pkg[a,b]": "<3,>=2"}
+
+    result = requirements_txt_parser("pkg[b,a]>=2\npkg[a,b]<3\n")
+    assert result["packages"] == {"pkg[a,b]": "<3,>=2"}
+
+
+def test_duplicate_package_constraints_combined_toml():
+    content = """
+[project]
+name = "test-package"
+version = "2020.0.0"
+dependencies = [
+  "pkg[a,b]<3",
+  "pkg[b,a]>=2",
+]
+"""
+    result = pyproject_toml_parser(content)
+    assert result["packages"] == {"pkg[a,b]": "<3,>=2"}
+
+
+def test_duplicate_pin_and_bound_are_combined():
+    result = requirements_txt_parser("pkg==2.0\npkg>=1\n")
+    assert result["packages"] == {"pkg": "==2.0,>=1"}
+
+
+def test_duplicate_package_without_spec_keeps_constraint():
+    result = requirements_txt_parser("pkg>=2\npkg\n")
+    assert result["packages"] == {"pkg": ">=2"}
+
+    result = requirements_txt_parser("pkg\npkg>=2\n")
+    assert result["packages"] == {"pkg": ">=2"}

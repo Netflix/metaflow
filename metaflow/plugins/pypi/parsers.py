@@ -19,6 +19,29 @@ def _build_dep_key(req):
     return dep_key
 
 
+def _add_package(packages, dep_key, dep_spec):
+    # The same package can be listed more than once (e.g. with extras
+    # written in a different order, which now maps to the same key).
+    # Combine the constraints instead of letting the last line silently
+    # drop the earlier ones.
+    if dep_key not in packages or not packages[dep_key]:
+        packages[dep_key] = dep_spec
+        return
+    if not dep_spec or dep_spec == packages[dep_key]:
+        return
+    from metaflow._vendor.packaging.specifiers import SpecifierSet
+
+    def _specifier_set(spec):
+        # A bare version is a pin: "2.0" means "==2.0".
+        if spec[0].isdigit():
+            spec = f"=={spec}"
+        return SpecifierSet(spec)
+
+    combined = _specifier_set(packages[dep_key])
+    combined &= _specifier_set(dep_spec)
+    packages[dep_key] = str(combined)
+
+
 def requirements_txt_parser(content: str):
     """
     Parse non-comment lines from a requirements.txt file as strictly valid
@@ -92,7 +115,7 @@ def requirements_txt_parser(content: str):
                 )
             parsed["python"] = dep_spec or None
         else:
-            parsed["packages"][dep_key] = dep_spec
+            _add_package(parsed["packages"], dep_key, dep_spec)
 
     return parsed
 
@@ -178,7 +201,7 @@ def pyproject_toml_parser(content: str):
                 )
             parsed["python"] = dep_spec or None
         else:
-            parsed["packages"][dep_key] = dep_spec
+            _add_package(parsed["packages"], dep_key, dep_spec)
 
     return parsed
 

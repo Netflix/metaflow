@@ -1,5 +1,19 @@
+import re
+
 from metaflow.decorators import FlowDecorator, StepDecorator
 from metaflow.metaflow_environment import InvalidEnvironmentException
+
+
+def _normalize_package_key(key):
+    # Package keys parsed from files have their extras sorted, so sort
+    # extras here too: a step override written as "pkg[b,a]" must replace
+    # a base entry keyed "pkg[a,b]" instead of sitting next to it.
+    match = re.match(r"^([^\[@]+)\[([^\]]*)\](@.*)?$", key)
+    if not match:
+        return key
+    name, extras, url = match.groups()
+    normalized = f"{name}[{','.join(sorted(e.strip() for e in extras.split(',')))}]"
+    return normalized + (url or "")
 
 
 class PyPIStepDecorator(StepDecorator):
@@ -47,8 +61,14 @@ class PyPIStepDecorator(StepDecorator):
                 pypi_base._attributes_with_user_values
             )
             self.attributes["packages"] = {
-                **super_attributes["packages"],
-                **self.attributes["packages"],
+                **{
+                    _normalize_package_key(k): v
+                    for k, v in super_attributes["packages"].items()
+                },
+                **{
+                    _normalize_package_key(k): v
+                    for k, v in self.attributes["packages"].items()
+                },
             }
             self.attributes["python"] = (
                 self.attributes["python"] or super_attributes["python"]
