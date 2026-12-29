@@ -98,7 +98,6 @@ class SaveLogsPeriodicallySidecar(object):
             new_sizes = list(map(_file_size, FILES))
             if new_sizes != sizes:
                 previous_sizes = sizes
-                sizes = new_sizes
                 if self._enable_debug_logs:
                     elapsed = time.time() - start_time
                     for path, previous, current in zip(
@@ -110,7 +109,8 @@ class SaveLogsPeriodicallySidecar(object):
                             % (path, previous, current, current - previous, elapsed),
                         )
                 try:
-                    self._call_save_logs()
-                except:
+                    if self._call_save_logs() == 0:
+                        sizes = new_sizes
+                except Exception:
                     pass
             time.sleep(update_delay(time.time() - start_time))
