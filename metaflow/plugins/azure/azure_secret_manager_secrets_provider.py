@@ -79,9 +79,12 @@ class AzureKeyVaultSecretsProvider(SecretsProvider):
             return False
         try:
             parsed_vault_url = urlparse(secret_id)
+            port = parsed_vault_url.port
         except ValueError:
             print("invalid vault url", file=sys.stderr)
             return False
+        if "@" in parsed_vault_url.netloc or port not in (None, 443):
+            raise MetaflowAzureKeyVaultBadVault("bad key vault domain %s" % secret_id)
         hostname = parsed_vault_url.hostname or ""
 
         k_v_domain_found = False
