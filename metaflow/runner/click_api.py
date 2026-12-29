@@ -1,7 +1,14 @@
 import os
 import sys
+import typing
 
 _py_ver = sys.version_info[:2]
+
+# Python 3.15 removed typing.no_type_check_decorator, deprecated since 3.13.
+# The vendored typing_extensions re-exports it at import time, so restore the name
+# before typeguard imports that module. See #3614.
+if not hasattr(typing, "no_type_check_decorator"):
+    typing.no_type_check_decorator = lambda func: func
 
 if _py_ver >= (3, 8):
     from metaflow._vendor.typeguard import TypeCheckError, check_type
