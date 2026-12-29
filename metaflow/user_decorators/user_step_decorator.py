@@ -543,8 +543,9 @@ class UserStepDecorator(UserStepDecoratorBase):
               - An exception to be raised (if None, the step is considered successful).
               - A dictionary with values to pass to `self.next()`. If an empty dictionary
                 is returned, the default arguments to `self.next()` for this step will be
-                used. Return None if you do not want to call `self.next()` at all
-                (this is typically the case as the step will call it itself).
+                used. Return None to not override the `self.next()` call (this is
+                typically the case as the step will call it itself). A skipped step
+                or an override from an inner decorator is then left as is.
         Note that returning None will gobble the exception.
         """
         if exception:

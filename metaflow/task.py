@@ -132,7 +132,11 @@ class MetaflowTask(object):
                 raised_exception = r
             elif isinstance(r, tuple):
                 if len(r) == 2:
-                    raised_exception, fake_next_call_args = r
+                    raised_exception, next_call_args = r
+                    # None and False mean "do not override the self.next call", so
+                    # keep what an inner decorator or a skipped step already set.
+                    if next_call_args is not None and next_call_args is not False:
+                        fake_next_call_args = next_call_args
                 else:
                     # The last argument is an exception to be re-raised. Used in
                     # user_step_decorator's post_step
