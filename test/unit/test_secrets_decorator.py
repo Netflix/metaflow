@@ -169,3 +169,30 @@ def test_validate_env_vars_rejects_mistyped_values(bad_value):
 def test_validate_env_vars_rejects_weird_keys(weird_key):
     with pytest.raises(MetaflowException):
         validate_env_vars({weird_key: "v"})
+
+
+@pytest.mark.parametrize(
+    "url, expected",
+    [
+        ("https://myvault.vault.azure.net/secrets/mysecret", True),
+        ("https://myvault.vault.azure.net:443/secrets/mysecret", True),
+        ("https://myvault.vault.azure.net:8443/secrets/mysecret", "bad_vault"),
+        ("https://myvault.vault.azure.net:abc/secrets/mysecret", False),
+        ("https://user:pass@myvault.vault.azure.net/secrets/mysecret", "bad_vault"),
+        ("https://@myvault.vault.azure.net/secrets/mysecret", "bad_vault"),
+        ("https://myvault.vault.azure.net.evil.com/secrets/mysecret", "bad_vault"),
+        ("https:///secrets/mysecret", "bad_vault"),
+    ],
+)
+def test_azure_key_vault_url_validation(url, expected):
+    from metaflow.plugins.azure.azure_secret_manager_secrets_provider import (
+        AzureKeyVaultSecretsProvider,
+        MetaflowAzureKeyVaultBadVault,
+    )
+
+    provider = AzureKeyVaultSecretsProvider()
+    if expected == "bad_vault":
+        with pytest.raises(MetaflowAzureKeyVaultBadVault):
+            provider._is_secret_id_fully_qualified_url(url)
+    else:
+        assert provider._is_secret_id_fully_qualified_url(url) is expected
