@@ -82,12 +82,12 @@ class AzureKeyVaultSecretsProvider(SecretsProvider):
         except ValueError:
             print("invalid vault url", file=sys.stderr)
             return False
-        hostname = parsed_vault_url.netloc
+        hostname = parsed_vault_url.hostname or ""
 
         k_v_domain_found = False
         actual_k_v_domain = ""
         for k_v_domain in self.key_vault_domains:
-            if k_v_domain in hostname:
+            if hostname.endswith(k_v_domain):
                 k_v_domain_found = True
                 actual_k_v_domain = k_v_domain
                 break
