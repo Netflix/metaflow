@@ -69,9 +69,12 @@ class StepFunctionsInternalDecorator(StepDecorator):
             and graph[graph[n].split_parents[-1]].type == "foreach"
             for n in graph[step_name].out_funcs
         ):
+            foreach_stack = getattr(flow, "_foreach_stack", None)
+            split_index = foreach_stack[-1].index if foreach_stack else None
             self._save_parent_task_id_for_foreach_join(
                 os.environ["METAFLOW_SPLIT_PARENT_TASK_ID_FOR_FOREACH_JOIN"],
                 os.environ["AWS_BATCH_JOB_ID"],
+                split_index=split_index,
             )
 
     def _save_foreach_cardinality(
@@ -82,10 +85,12 @@ class StepFunctionsInternalDecorator(StepDecorator):
         )
 
     def _save_parent_task_id_for_foreach_join(
-        self, foreach_split_task_id, foreach_join_parent_task_id
+        self, foreach_split_task_id, foreach_join_parent_task_id, split_index=None
     ):
         DynamoDbClient().save_parent_task_id_for_foreach_join(
-            foreach_split_task_id, foreach_join_parent_task_id
+            foreach_split_task_id,
+            foreach_join_parent_task_id,
+            split_index=split_index,
         )
 
     def _ttl(self):
