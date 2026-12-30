@@ -338,17 +338,21 @@ class FileCache(object):
         digest = sha1(full_key.encode("utf-8", errors="surrogateescape")).hexdigest()[
             :16
         ]
-        max_prefix_bytes = _MAX_CACHE_ID_LEN - len(digest) - 1
+        # Prefix with '_' so shortened IDs are disjoint from unchanged IDs
+        # (which always begin with a datastore type name like 'local.' or 's3.').
+        max_prefix_bytes = _MAX_CACHE_ID_LEN - len(digest) - 2
         prefix = (
             encoded[:max_prefix_bytes].decode("utf-8", errors="ignore").rstrip("._")
         )
-        return "%s_%s" % (prefix, digest) if prefix else digest
+        return "_%s_%s" % (prefix, digest) if prefix else "_%s" % digest
 
     @staticmethod
     def flow_ds_id(ds_type, ds_root, flow_name):
         sanitized_root = FileCache._sanitize_ds_root(ds_root)
         cache_id = ".".join([ds_type, sanitized_root, flow_name])
-        return FileCache._bound_cache_id(cache_id, (ds_type, ds_root, flow_name))
+        return FileCache._bound_cache_id(
+            cache_id, ("flow", ds_type, ds_root, flow_name)
+        )
 
     @staticmethod
     def task_ds_id(ds_type, ds_root, flow_name, run_id, step_name, task_id, attempt):
@@ -366,7 +370,16 @@ class FileCache(object):
         )
         return FileCache._bound_cache_id(
             cache_id,
-            (ds_type, ds_root, flow_name, run_id, step_name, task_id, str(attempt)),
+            (
+                "task",
+                ds_type,
+                ds_root,
+                flow_name,
+                run_id,
+                step_name,
+                task_id,
+                str(attempt),
+            ),
         )
 
     def _garbage_collect(self):

@@ -179,6 +179,8 @@ def test_long_flow_name_stays_within_name_max_and_remains_distinct(tmp_path):
 
     for cache_id in (flow_id_a, flow_id_b, task_id_a, task_id_b):
         assert len(cache_id.encode("utf-8")) <= 255
+    assert task_id_a.startswith("_")
+    assert not FileCache.flow_ds_id("local", ds_root, "ShortFlow").startswith("_")
     assert flow_id_a != flow_id_b
     assert flow_id_a.lower() != flow_id_b.lower()
     assert task_id_a != task_id_b
