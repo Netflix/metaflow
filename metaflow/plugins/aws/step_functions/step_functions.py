@@ -778,6 +778,8 @@ class StepFunctions(object):
                         "split_parent_task_id_%s.$"
                         % self.graph[node.out_funcs[0]].split_parents[-1]
                     ]
+                    if self.workflow_timeout:
+                        env["METAFLOW_SFN_WORKFLOW_TIMEOUT"] = self.workflow_timeout
 
                 # Set ttl for the values we set in AWS DynamoDB.
                 if node.type == "foreach":
