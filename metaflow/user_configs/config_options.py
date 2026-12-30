@@ -429,8 +429,32 @@ class ConfigInput:
                 return None
             raise exc
 
+        if has_all_kv:
+            self._clear_kv_env_var()
+
         debug.userconf_exec("Finalized configs: %s" % str(to_return))
         return to_return
+
+    @staticmethod
+    def _clear_kv_env_var():
+        # Schedulers like Argo Workflows and Step Functions inject
+        # METAFLOW_FLOW_CONFIG_VALUE with internal `kv.<name>` pointers to this
+        # flow's code package. Once consumed, remove it from os.environ so child
+        # flows spawned from a task (via Runner, Deployer, or subprocess) do not
+        # inherit the parent's package config references.
+        env_val = os.environ.get("METAFLOW_FLOW_CONFIG_VALUE")
+        if not env_val:
+            return
+        try:
+            parsed = json.loads(env_val)
+        except (ValueError, TypeError):
+            return
+        if (
+            isinstance(parsed, dict)
+            and parsed
+            and all(isinstance(v, str) and v.startswith("kv.") for v in parsed.values())
+        ):
+            os.environ.pop("METAFLOW_FLOW_CONFIG_VALUE", None)
 
     def process_configs_click(self, ctx, param, value):
         return self.process_configs(
