@@ -9,7 +9,11 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
 
-from metaflow.plugins.aws.step_functions.dynamo_db_client import DynamoDbClient
+import metaflow
+from metaflow.plugins.aws.step_functions.dynamo_db_client import (
+    DynamoDbClient,
+    _FOREACH_JOIN_CHUNK_SIZE,
+)
 
 
 @pytest.fixture
@@ -144,6 +148,115 @@ def test_dynamodb_client_save_without_split_index_is_backward_compatible(mocker)
     assert stored == {"job-legacy"}
 
 
+def test_dynamodb_client_shards_large_foreach_across_items(mocker):
+    items = {}
+    mock_boto = mocker.Mock()
+
+    def put_item(**kwargs):
+        item = kwargs["Item"]
+        items[item["pathspec"]["S"]] = {
+            "for_each_cardinality": {"NS": list(item["for_each_cardinality"]["NS"])},
+            "ttl": item["ttl"],
+        }
+
+    def update_item(**kwargs):
+        key = kwargs["Key"]["pathspec"]["S"]
+        entry = items.setdefault(key, {})
+        ss = entry.setdefault("parent_task_ids_for_foreach_join", {"SS": set()})["SS"]
+        ss.update(kwargs["ExpressionAttributeValues"][":val"]["SS"])
+        if ":ttl" in kwargs["ExpressionAttributeValues"]:
+            assert kwargs["ExpressionAttributeNames"] == {"#ttl": "ttl"}
+            entry.setdefault("ttl", kwargs["ExpressionAttributeValues"][":ttl"])
+
+    def get_item(**kwargs):
+        key = kwargs["Key"]["pathspec"]["S"]
+        if key not in items:
+            return {}
+        stored_item = items[key]
+        out = {}
+        if "parent_task_ids_for_foreach_join" in stored_item:
+            out["parent_task_ids_for_foreach_join"] = {
+                "SS": sorted(
+                    stored_item["parent_task_ids_for_foreach_join"]["SS"], reverse=True
+                )
+            }
+        if (
+            "for_each_cardinality" in kwargs.get("ProjectionExpression", "")
+            and "for_each_cardinality" in stored_item
+        ):
+            out["for_each_cardinality"] = stored_item["for_each_cardinality"]
+        return {"Item": out}
+
+    mock_boto.put_item.side_effect = put_item
+    mock_boto.update_item.side_effect = update_item
+    mock_boto.get_item.side_effect = get_item
+
+    client = DynamoDbClient.__new__(DynamoDbClient)
+    client._client = mock_boto
+    client.name = "test-table"
+
+    total = 10000
+    client.save_foreach_cardinality("split-big", total, ttl=999999)
+
+    expected_ids = ["%08x-0000-4000-8000-%012x" % (total - i, i) for i in range(total)]
+    for idx, task_id in enumerate(expected_ids):
+        client.save_parent_task_id_for_foreach_join(
+            "split-big", task_id, split_index=idx, ttl=999999
+        )
+
+    # 10,000 splits spread across 3 items (4000 + 4000 + 2000), keeping each
+    # item well below DynamoDB's 400 KiB limit and setting TTL on extra chunks.
+    assert set(items.keys()) == {"split-big", "split-big:1", "split-big:2"}
+    assert len(items["split-big"]["parent_task_ids_for_foreach_join"]["SS"]) == (
+        _FOREACH_JOIN_CHUNK_SIZE
+    )
+    assert len(items["split-big:1"]["parent_task_ids_for_foreach_join"]["SS"]) == (
+        _FOREACH_JOIN_CHUNK_SIZE
+    )
+    assert len(items["split-big:2"]["parent_task_ids_for_foreach_join"]["SS"]) == (
+        total - 2 * _FOREACH_JOIN_CHUNK_SIZE
+    )
+    assert items["split-big:1"]["ttl"] == {"N": "999999"}
+    assert items["split-big:2"]["ttl"] == {"N": "999999"}
+
+    for key, item in items.items():
+        ss_bytes = sum(
+            len(s.encode("utf-8"))
+            for s in item["parent_task_ids_for_foreach_join"]["SS"]
+        )
+        ns_bytes = sum(
+            len(n.encode("utf-8"))
+            for n in item.get("for_each_cardinality", {}).get("NS", [])
+        )
+        assert ss_bytes + ns_bytes < 300 * 1024, key
+
+    assert client.get_parent_task_ids_for_foreach_join("split-big") == expected_ids
+
+
+def test_dynamodb_client_large_rolling_upgrade_skips_absent_chunks(mocker):
+    mock_boto = mocker.Mock()
+    legacy_ids = ["job-%04d" % i for i in range(5000)]
+
+    def get_item(**kwargs):
+        key = kwargs["Key"]["pathspec"]["S"]
+        if key == "split-legacy":
+            return {
+                "Item": {
+                    "parent_task_ids_for_foreach_join": {"SS": legacy_ids},
+                    "for_each_cardinality": {"NS": [str(i) for i in range(5000)]},
+                }
+            }
+        # Extra chunk item does not exist because tasks ran on older code.
+        return {}
+
+    mock_boto.get_item.side_effect = get_item
+    client = DynamoDbClient.__new__(DynamoDbClient)
+    client._client = mock_boto
+    client.name = "test-table"
+
+    assert client.get_parent_task_ids_for_foreach_join("split-legacy") == legacy_ids
+
+
 FLAT_FOREACH_FLOW = """\
 from metaflow import FlowSpec, step
 
@@ -268,6 +381,15 @@ if __name__ == "__main__":
 """
 
 
+def _subprocess_pythonpath():
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(metaflow.__file__)))
+    parts = [repo_root]
+    for entry in os.environ.get("PYTHONPATH", "").split(os.pathsep):
+        if entry:
+            parts.append(os.path.abspath(entry))
+    return os.pathsep.join(parts)
+
+
 def _sfn_base_env(endpoint, tmp_path):
     mf_home = tmp_path / "mfhome"
     mf_home.mkdir(exist_ok=True)
@@ -278,6 +400,7 @@ def _sfn_base_env(endpoint, tmp_path):
         and k not in ("AWS_PROFILE", "AWS_SESSION_TOKEN", "AWS_DEFAULT_PROFILE")
     }
     env.update(
+        PYTHONPATH=_subprocess_pythonpath(),
         USERNAME="repro",
         METAFLOW_HOME=str(mf_home),
         METAFLOW_RUN_ID="r1",

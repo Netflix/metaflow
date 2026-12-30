@@ -75,6 +75,7 @@ class StepFunctionsInternalDecorator(StepDecorator):
                 os.environ["METAFLOW_SPLIT_PARENT_TASK_ID_FOR_FOREACH_JOIN"],
                 os.environ["AWS_BATCH_JOB_ID"],
                 split_index=split_index,
+                ttl=self._ttl(),
             )
 
     def _save_foreach_cardinality(
@@ -85,12 +86,17 @@ class StepFunctionsInternalDecorator(StepDecorator):
         )
 
     def _save_parent_task_id_for_foreach_join(
-        self, foreach_split_task_id, foreach_join_parent_task_id, split_index=None
+        self,
+        foreach_split_task_id,
+        foreach_join_parent_task_id,
+        split_index=None,
+        ttl=None,
     ):
         DynamoDbClient().save_parent_task_id_for_foreach_join(
             foreach_split_task_id,
             foreach_join_parent_task_id,
             split_index=split_index,
+            ttl=ttl,
         )
 
     def _ttl(self):
