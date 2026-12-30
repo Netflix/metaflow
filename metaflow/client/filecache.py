@@ -2,12 +2,11 @@ from __future__ import print_function
 from collections import OrderedDict
 import json
 import os
+import re
 import sys
 import time
 from tempfile import NamedTemporaryFile
 from hashlib import sha1
-
-from urllib.parse import urlparse
 
 from metaflow.datastore import FlowDataStore
 from metaflow.datastore.content_addressed_store import BlobCache
@@ -23,6 +22,10 @@ from metaflow.metaflow_profile import from_start
 from metaflow.plugins import DATASTORES
 
 NEW_FILE_QUARANTINE = 10
+
+_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
+_UNSAFE_ROOT_CHARS_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_MAX_SANITIZED_ROOT_LEN = 64
 
 if sys.version_info[0] >= 3 and sys.version_info[1] >= 2:
 
@@ -313,15 +316,26 @@ class FileCache(object):
         self._objects = sorted(objects, reverse=False)
 
     @staticmethod
+    def _sanitize_ds_root(ds_root):
+        without_scheme = _SCHEME_RE.sub("", ds_root)
+        sanitized_root = (
+            _UNSAFE_ROOT_CHARS_RE.sub("_", without_scheme)
+            .strip("._")[:_MAX_SANITIZED_ROOT_LEN]
+            .rstrip("._")
+        )
+        root_hash = sha1(ds_root.encode("utf-8", errors="surrogateescape")).hexdigest()[
+            :16
+        ]
+        return "%s_%s" % (sanitized_root, root_hash) if sanitized_root else root_hash
+
+    @staticmethod
     def flow_ds_id(ds_type, ds_root, flow_name):
-        p = urlparse(ds_root)
-        sanitized_root = (p.netloc + p.path).replace("/", "_")
+        sanitized_root = FileCache._sanitize_ds_root(ds_root)
         return ".".join([ds_type, sanitized_root, flow_name])
 
     @staticmethod
     def task_ds_id(ds_type, ds_root, flow_name, run_id, step_name, task_id, attempt):
-        p = urlparse(ds_root)
-        sanitized_root = (p.netloc + p.path).replace("/", "_")
+        sanitized_root = FileCache._sanitize_ds_root(ds_root)
         return ".".join(
             [
                 ds_type,
