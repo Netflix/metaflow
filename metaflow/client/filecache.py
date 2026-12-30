@@ -26,6 +26,7 @@ NEW_FILE_QUARANTINE = 10
 _SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
 _UNSAFE_ROOT_CHARS_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _MAX_SANITIZED_ROOT_LEN = 64
+_MAX_CACHE_ID_LEN = 255
 
 if sys.version_info[0] >= 3 and sys.version_info[1] >= 2:
 
@@ -329,14 +330,30 @@ class FileCache(object):
         return "%s_%s" % (sanitized_root, root_hash) if sanitized_root else root_hash
 
     @staticmethod
+    def _bound_cache_id(cache_id, key_parts):
+        encoded = cache_id.encode("utf-8", errors="surrogateescape")
+        if len(encoded) <= _MAX_CACHE_ID_LEN:
+            return cache_id
+        full_key = "\0".join(str(p) for p in key_parts)
+        digest = sha1(full_key.encode("utf-8", errors="surrogateescape")).hexdigest()[
+            :16
+        ]
+        max_prefix_bytes = _MAX_CACHE_ID_LEN - len(digest) - 1
+        prefix = (
+            encoded[:max_prefix_bytes].decode("utf-8", errors="ignore").rstrip("._")
+        )
+        return "%s_%s" % (prefix, digest) if prefix else digest
+
+    @staticmethod
     def flow_ds_id(ds_type, ds_root, flow_name):
         sanitized_root = FileCache._sanitize_ds_root(ds_root)
-        return ".".join([ds_type, sanitized_root, flow_name])
+        cache_id = ".".join([ds_type, sanitized_root, flow_name])
+        return FileCache._bound_cache_id(cache_id, (ds_type, ds_root, flow_name))
 
     @staticmethod
     def task_ds_id(ds_type, ds_root, flow_name, run_id, step_name, task_id, attempt):
         sanitized_root = FileCache._sanitize_ds_root(ds_root)
-        return ".".join(
+        cache_id = ".".join(
             [
                 ds_type,
                 sanitized_root,
@@ -346,6 +363,10 @@ class FileCache(object):
                 task_id,
                 str(attempt),
             ]
+        )
+        return FileCache._bound_cache_id(
+            cache_id,
+            (ds_type, ds_root, flow_name, run_id, step_name, task_id, str(attempt)),
         )
 
     def _garbage_collect(self):

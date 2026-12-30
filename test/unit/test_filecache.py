@@ -6,6 +6,7 @@ import sys
 
 import pytest
 
+import metaflow
 from metaflow.client.filecache import FileBlobCache, FileCache, TaskMetadataCache
 
 COLLIDING_ROOT_PAIRS = [
@@ -162,6 +163,45 @@ def test_long_ds_root_writes_to_file_and_metadata_caches(tmp_path):
     assert blob_cache.load_key("abcdef0123456789") == b"payload"
 
 
+def test_long_flow_name_stays_within_name_max_and_remains_distinct(tmp_path):
+    long_flow_a = "F" * 210 + "_A"
+    long_flow_b = "F" * 210 + "_B"
+    ds_root = "/tmp/.metaflow"
+
+    flow_id_a = FileCache.flow_ds_id("local", ds_root, long_flow_a)
+    flow_id_b = FileCache.flow_ds_id("local", ds_root, long_flow_b)
+    task_id_a = FileCache.task_ds_id(
+        "local", ds_root, long_flow_a, "sched-1", "end", "t2", 0
+    )
+    task_id_b = FileCache.task_ds_id(
+        "local", ds_root, long_flow_b, "sched-1", "end", "t2", 0
+    )
+
+    for cache_id in (flow_id_a, flow_id_b, task_id_a, task_id_b):
+        assert len(cache_id.encode("utf-8")) <= 255
+    assert flow_id_a != flow_id_b
+    assert flow_id_a.lower() != flow_id_b.lower()
+    assert task_id_a != task_id_b
+    assert task_id_a.lower() != task_id_b.lower()
+
+    # Verify real disk writes succeed for a 210-character flow name and a
+    # 250-character flow name in both TaskMetadataCache and FileBlobCache.
+    fc = FileCache(cache_dir=str(tmp_path / "cache"))
+    very_long_flow = "F" * 250
+    meta_cache = TaskMetadataCache(fc, "local", ds_root, very_long_flow)
+    meta_cache.store_metadata("sched-1", "end", "t2", 0, {"objects": {}, "info": {}})
+    assert meta_cache.load_metadata("sched-1", "end", "t2", 0) == {
+        "objects": {},
+        "info": {},
+    }
+
+    blob_cache = FileBlobCache(
+        fc, FileCache.flow_ds_id("local", ds_root, very_long_flow)
+    )
+    blob_cache.store_key("0123456789abcdef", b"data")
+    assert blob_cache.load_key("0123456789abcdef") == b"data"
+
+
 def test_ds_ids_are_deterministic():
     assert FileCache.flow_ds_id(
         "s3", "s3://bkt/ml/dev/metaflow", "TrainingFlow"
@@ -217,6 +257,15 @@ def _create_scheduled_run(flow_file, run_dir, model_value, env):
     )
 
 
+def _subprocess_pythonpath():
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(metaflow.__file__)))
+    parts = [repo_root]
+    for entry in os.environ.get("PYTHONPATH", "").split(os.pathsep):
+        if entry:
+            parts.append(os.path.abspath(entry))
+    return os.pathsep.join(parts)
+
+
 @pytest.mark.parametrize(
     ("dir_a", "dir_b"),
     [
@@ -234,6 +283,7 @@ def test_spin_and_client_isolate_colliding_datastore_roots(tmp_path, dir_a, dir_
 
     env = {k: v for k, v in os.environ.items() if not k.startswith("METAFLOW_")}
     env.update(
+        PYTHONPATH=_subprocess_pythonpath(),
         USERNAME="repro",
         METAFLOW_HOME=str(mf_home),
         METAFLOW_CLIENT_CACHE_PATH=str(cache_dir),
