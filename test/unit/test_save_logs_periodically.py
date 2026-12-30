@@ -1,4 +1,5 @@
 import os
+import shlex
 import sys
 import textwrap
 from types import SimpleNamespace
@@ -80,7 +81,8 @@ def _patch_save_logs_child_process(monkeypatch, tmp_path):
     python_bin = tmp_path / "bin"
     python_bin.mkdir()
     python = python_bin / "python"
-    python.write_text('#!/bin/sh\nexec %s "$@"\n' % sys.executable)
+    # Quote the interpreter path: the wrapper breaks if it contains a space.
+    python.write_text('#!/bin/sh\nexec %s "$@"\n' % shlex.quote(sys.executable))
     python.chmod(0o755)
     monkeypatch.setenv(
         "PATH",
