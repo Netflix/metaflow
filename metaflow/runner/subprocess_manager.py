@@ -478,6 +478,7 @@ class CommandManager(object):
             if position is not None:
                 f.seek(position)
 
+            last_line_time = time.monotonic()
             while True:
                 # wait for a small time for complete lines to be written to the file
                 # else, there's a possibility that a line may not be completely
@@ -485,16 +486,7 @@ class CommandManager(object):
                 # This is not a problem, but improves readability.
                 await asyncio.sleep(log_write_delay)
 
-                try:
-                    if timeout_per_line is None:
-                        line = f.readline()
-                    else:
-                        line = await asyncio.wait_for(f.readline(), timeout_per_line)
-                except asyncio.TimeoutError as e:
-                    raise LogReadTimeoutError(
-                        "Timeout while reading a line from the log file for the "
-                        "stream: %s" % stream
-                    ) from e
+                line = f.readline()
 
                 # when we encounter an empty line
                 if not line:
@@ -503,6 +495,15 @@ class CommandManager(object):
                     # will be written to it
                     if self.process.returncode is not None:
                         break
+                    # or no line was written within the timeout
+                    elif (
+                        timeout_per_line is not None
+                        and time.monotonic() - last_line_time > timeout_per_line
+                    ):
+                        raise LogReadTimeoutError(
+                            "Timeout while reading a line from the log file for the "
+                            "stream: %s" % stream
+                        )
                     # or the process is still running and more logs could be written to
                     # the file, in which case we continue reading the log file
                     else:
@@ -510,6 +511,8 @@ class CommandManager(object):
 
                 position = f.tell()
                 yield position, line.rstrip()
+                # reset after the yield so the consumer's time is not counted
+                last_line_time = time.monotonic()
 
     async def emit_logs(
         self, stream: str = "stdout", custom_logger: Callable[..., None] = print
