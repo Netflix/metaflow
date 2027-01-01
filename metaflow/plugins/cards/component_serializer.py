@@ -427,6 +427,7 @@ class CardComponentCollector:
             "__getitem__": {},
             "append": False,
             "extend": False,
+            "components": False,
             "update": False,
             "update_no_id": False,
         }
