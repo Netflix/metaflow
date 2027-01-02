@@ -28,6 +28,25 @@ def _format_dependency_key(req):
     return dep_key
 
 
+def _merge_package_specifier(specifiers, dep_key, specifier):
+    """
+    Combine PEP 440 specifiers when a canonical dependency key appears twice.
+
+    Parameters
+    ----------
+    specifiers : dict
+        Mapping from canonical dependency key to accumulated ``SpecifierSet``.
+    dep_key : str
+        Canonical dependency key produced by ``_format_dependency_key``.
+    specifier : SpecifierSet
+        Parsed PEP 440 specifier set to merge into ``specifiers[dep_key]``.
+    """
+    if dep_key in specifiers:
+        specifiers[dep_key] = specifiers[dep_key] & specifier
+    else:
+        specifiers[dep_key] = specifier
+
+
 def requirements_txt_parser(content: str):
     """
     Parse non-comment lines from a requirements.txt file as strictly valid
@@ -63,6 +82,7 @@ def requirements_txt_parser(content: str):
     from metaflow._vendor.packaging.requirements import Requirement, InvalidRequirement
 
     parsed = {"packages": {}, "python": None}
+    specifiers = {}
 
     inline_comment_pattern = re.compile(r"\s+#.*$")
     for line in content.splitlines():
@@ -101,8 +121,9 @@ def requirements_txt_parser(content: str):
                 )
             parsed["python"] = dep_spec or None
         else:
-            parsed["packages"][dep_key] = dep_spec
+            _merge_package_specifier(specifiers, dep_key, req.specifier)
 
+    parsed["packages"] = {k: str(v).lstrip(" =") for k, v in specifiers.items()}
     return parsed
 
 
@@ -155,6 +176,7 @@ def pyproject_toml_parser(content: str):
     requires_python = project.get("requires-python")
 
     parsed = {"packages": {}, "python": None}
+    specifiers = {}
 
     if requires_python is not None:
         # If present, store verbatim; note that PEP 621 does not necessarily
@@ -187,8 +209,9 @@ def pyproject_toml_parser(content: str):
                 )
             parsed["python"] = dep_spec or None
         else:
-            parsed["packages"][dep_key] = dep_spec
+            _merge_package_specifier(specifiers, dep_key, req.specifier)
 
+    parsed["packages"] = {k: str(v).lstrip("=") for k, v in specifiers.items()}
     return parsed
 
 
