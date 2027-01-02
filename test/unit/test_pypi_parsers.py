@@ -1,3 +1,9 @@
+import os
+import subprocess
+import sys
+
+import pytest
+
 from metaflow.plugins.pypi.parsers import (
     requirements_txt_parser,
     conda_environment_yml_parser,
@@ -114,3 +120,126 @@ def test_toml_parser():
     assert result["python"] == ">=3.8"
     assert result["packages"]["dummypkg"] == "1.1.1"
     assert result["packages"]["anotherpkg"] == "0.0.1"
+
+
+@pytest.mark.parametrize(
+    "spec, expected_key, expected_version",
+    [
+        ("pkg[z,a,m]==1.0", "pkg[a,m,z]", "1.0"),
+        (
+            "pkg[z,a] @ https://example.com/pkg.whl",
+            "pkg[a,z]@https://example.com/pkg.whl",
+            "",
+        ),
+    ],
+    ids=["multiple_extras", "extras_with_url"],
+)
+def test_parsers_sort_extras_canonically(spec, expected_key, expected_version):
+    req_result = requirements_txt_parser(spec)
+    assert req_result["packages"] == {expected_key: expected_version}
+
+    toml_content = f'[project]\ndependencies = ["{spec}"]\n'
+    toml_result = pyproject_toml_parser(toml_content)
+    assert toml_result["packages"] == {expected_key: expected_version}
+
+
+def test_parsers_extras_deterministic_across_pythonhashseed():
+    import metaflow
+
+    repo_root = os.path.dirname(os.path.dirname(metaflow.__file__))
+    toml_doc = '[project]\ndependencies = ["pkg[z,a,m]==1.0"]\n'
+    code = (
+        "import json; "
+        "from metaflow.plugins.pypi.parsers import "
+        "requirements_txt_parser, pyproject_toml_parser; "
+        "req = requirements_txt_parser('pkg[z,a,m]==1.0')['packages']; "
+        f"toml = pyproject_toml_parser({toml_doc!r})['packages']; "
+        "print(json.dumps({'req': req, 'toml': toml}))"
+    )
+    outputs = []
+    for seed in ("1", "2", "3", "42"):
+        env = os.environ.copy()
+        env["PYTHONHASHSEED"] = seed
+        existing_pp = env.get("PYTHONPATH")
+        env["PYTHONPATH"] = (
+            f"{repo_root}{os.pathsep}{existing_pp}" if existing_pp else repo_root
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        outputs.append(proc.stdout.strip())
+
+    expected = '{"req": {"pkg[a,m,z]": "1.0"}, "toml": {"pkg[a,m,z]": "1.0"}}'
+    assert all(out == expected for out in outputs)
+
+
+@pytest.mark.parametrize(
+    "lines, expected_spec",
+    [
+        (["pkg[z,a]>=2", "pkg[a,z]<3"], "<3,>=2"),
+        (["pkg[a,z]<3", "pkg[z,a]>=2"], "<3,>=2"),
+        (["pkg[z,a]>=2", "pkg[a,z]"], ">=2"),
+        (["pkg[z,a]==1.0", "pkg[a,z]<2"], "<2,==1.0"),
+        (["pkg[z,a]==1.0", "pkg[a,z]>=0.5"], "1.0,>=0.5"),
+        (["pkg[z,a]==1.0", "pkg[a,z]==1.0"], "1.0"),
+        (["pkg[z,a]==1.0", "pkg[a,z]==2.0"], "1.0,==2.0"),
+    ],
+    ids=[
+        "range_merged",
+        "range_merged_reversed",
+        "unconstrained_preserves_existing",
+        "pin_and_upper_bound",
+        "pin_first_and_lower_bound",
+        "duplicate_pin_deduplicated",
+        "conflicting_pins_preserved",
+    ],
+)
+def test_parsers_merge_constraints_for_reordered_extras(lines, expected_spec):
+    req_content = "\n".join(lines)
+    assert requirements_txt_parser(req_content)["packages"] == {
+        "pkg[a,z]": expected_spec
+    }
+
+    deps = ", ".join(f'"{line}"' for line in lines)
+    toml_content = f"[project]\ndependencies = [{deps}]\n"
+    assert pyproject_toml_parser(toml_content)["packages"] == {
+        "pkg[a,z]": expected_spec
+    }
+
+
+def test_parsers_merge_reordered_extras_deterministically_on_hash_collision():
+    import metaflow
+
+    repo_root = os.path.dirname(os.path.dirname(metaflow.__file__))
+    req_doc = "pkg[z,a]>=2\npkg[a,z]<3\n"
+    toml_doc = '[project]\ndependencies = ["pkg[z,a]>=2", "pkg[a,z]<3"]\n'
+    code = (
+        "import json; "
+        "from metaflow.plugins.pypi.parsers import "
+        "requirements_txt_parser, pyproject_toml_parser; "
+        f"req = requirements_txt_parser({req_doc!r})['packages']; "
+        f"toml = pyproject_toml_parser({toml_doc!r})['packages']; "
+        "print(json.dumps({'req': req, 'toml': toml}))"
+    )
+    # Seed 2 produces distinct set iteration orders for ['z', 'a'] vs ['a', 'z'].
+    for seed in ("1", "2", "21", "23"):
+        env = os.environ.copy()
+        env["PYTHONHASHSEED"] = seed
+        existing_pp = env.get("PYTHONPATH")
+        env["PYTHONPATH"] = (
+            f"{repo_root}{os.pathsep}{existing_pp}" if existing_pp else repo_root
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert proc.stdout.strip() == (
+            '{"req": {"pkg[a,z]": "<3,>=2"}, "toml": {"pkg[a,z]": "<3,>=2"}}'
+        )

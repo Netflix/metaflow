@@ -1,5 +1,28 @@
+import re
+
 from metaflow.decorators import FlowDecorator, StepDecorator
 from metaflow.metaflow_environment import InvalidEnvironmentException
+
+_DEP_KEY_EXTRAS_RE = re.compile(r"^([A-Za-z0-9._-]+)\[([^\]]+)\](\s*@.*)?$")
+
+
+def _canonicalize_package_key(key):
+    """
+    Sort comma-separated extras inside a package key so overrides match
+    canonical keys produced by dependency parsers regardless of extras order.
+    """
+    if not isinstance(key, str):
+        return key
+    match = _DEP_KEY_EXTRAS_RE.match(key)
+    if not match:
+        return key
+    name, extras, url_suffix = match.groups()
+    sorted_extras = ",".join(
+        sorted({extra.strip() for extra in extras.split(",") if extra.strip()})
+    )
+    if not sorted_extras:
+        return key
+    return f"{name}[{sorted_extras}]{url_suffix or ''}"
 
 
 class PyPIStepDecorator(StepDecorator):
@@ -46,10 +69,17 @@ class PyPIStepDecorator(StepDecorator):
             self._attributes_with_user_values.update(
                 pypi_base._attributes_with_user_values
             )
-            self.attributes["packages"] = {
-                **super_attributes["packages"],
-                **self.attributes["packages"],
+            merged_packages = {
+                _canonicalize_package_key(k): v
+                for k, v in super_attributes["packages"].items()
             }
+            merged_packages.update(
+                {
+                    _canonicalize_package_key(k): v
+                    for k, v in self.attributes["packages"].items()
+                }
+            )
+            self.attributes["packages"] = merged_packages
             self.attributes["python"] = (
                 self.attributes["python"] or super_attributes["python"]
             )
